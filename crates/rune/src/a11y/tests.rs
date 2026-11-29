@@ -745,23 +745,32 @@ fn a_list_replaced_at_its_path_leaves_no_rows_behind() {
     assert!(find(&rt.accessibility_json(), "rows").unwrap()["setSize"].is_null(), "nor the list's size");
 }
 
-/// A list whose element is a virtual list only until the layout of `anchor` is known: a
-/// second build pass of the same commit puts an empty growth stack at its path.
-struct Passes;
+/// A list that is a virtual list while the element `probe` reads short. `tall` makes the probe
+/// tall: the commit that changes it builds the list in its first pass, from the height the last
+/// layout read, and an empty growth stack at its path in the second, from the new one.
+struct Passes { tall: bool }
 
-fn passes(_: &Passes, cx: &mut Cx<Passes>) -> El {
+fn passes(s: &Passes, cx: &mut Cx<Passes>) -> El {
+    let short = cx.layout_size("probe").is_none_or(|size| size[1] < 100.0);
     let rows = col().key("rows").role("list").growth(GrowthSpec::default());
-    let rows = if cx.layout_size("anchor").is_some() { rows } else {
+    let rows = if !short { rows } else {
         rows.virtual_rows(500, 20.0, |_: &Passes, i| format!("r{i}").into(), |_: &Passes, i| row().role("listitem").h(20.0).child(text(format!("Row {i}"))))
             .virtual_row_label(|_: &Passes, i| format!("Row {i}"))
     };
-    col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(col().key("anchor").w_full().child(rows))
+    col().key("root").w_full()
+        .child(crate::el().key("probe").w_full().h(if s.tall { 150.0 } else { 10.0 }))
+        .child(col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(rows))
 }
 
 #[test]
 fn a_list_an_earlier_pass_built_is_gone_when_the_last_pass_replaced_it() {
-    let mut rt = Runtime::new(Passes, passes, (300.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(Passes { tall: false }, passes, (300.0, 400.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
+    assert!(list_items(&rt.accessibility_tree()).len() >= 500, "a list while the probe is short");
+    let commits = rt.commits;
+    rt.update(|s, _| s.tall = true);
+    rt.frame(0.0);
+    assert_eq!(rt.commits, commits + 1, "one commit, in two passes");
     assert!(list_items(&rt.accessibility_tree()).is_empty(), "no rows from the first pass's list");
 }
 
@@ -787,9 +796,10 @@ fn scrolling_another_list_doesnt_bring_back_a_replaced_ones_rows() {
     for _ in 0..20 { rt.frame(0.1); }
     let ghosts = |rt: &Runtime<Swap>| rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with('a') && k[1..].parse::<usize>().is_ok()).collect::<Vec<_>>();
     assert!(ghosts(&rt).is_empty(), "the replaced list's rows left: {:?}", ghosts(&rt));
-    let down = request(&rt, "s2", Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(accesskit::Point { x: 0.0, y: 2000.0 })));
-    assert!(rt.a11y_action(&down));
-    for _ in 0..6 { rt.frame(0.0); }
+    // A wheel over the second list: only its window moves, the commit that remounts rows alone.
+    let frame = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("s2")).unwrap().rect;
+    for _ in 0..10 { rt.wheel(frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0, -400.0); rt.frame(1.0 / 60.0); }
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
     assert!(offset_at(&rt, "root/s2") > 0.0, "the second list scrolled");
     assert!(ghosts(&rt).is_empty(), "the replaced list's rows stay gone: {:?}", ghosts(&rt));
     assert!(!list_items(&rt.accessibility_tree()).iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("A "))));
