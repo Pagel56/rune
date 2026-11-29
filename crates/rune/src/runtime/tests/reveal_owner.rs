@@ -103,3 +103,34 @@ fn a_reveal_scoped_to_one_viewport_never_moves_another() {
     assert_eq!(offset_at(&rt, "root/left"), 0.0, "the left viewport stays put");
     assert!(offset_at(&rt, "root/right") > 5000.0, "the right list showed its row: {}", offset_at(&rt, "root/right"));
 }
+
+/// A list whose row r40 holds, at its top, a child keyed `r40` too.
+struct Twin;
+
+fn twin(_: &Twin, _: &mut Cx<Twin>) -> El {
+    col().key("list").w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(80, 40.0,
+            |_: &Twin, i| format!("r{i}").into(),
+            |_: &Twin, i| {
+                let row = col().w_full().h(40.0);
+                if i == 40 { row.child(el().key("r40").w_full().h(10.0)) } else { row.child(crate::text(format!("row {i}"))) }
+            }))
+}
+
+#[test]
+fn a_rows_key_centres_the_row_not_a_child_keyed_like_it() {
+    // Unbuilt, then already built: both times the 40-point row sits centred, 30 points down.
+    for built in [false, true] {
+        let mut rt = Runtime::new(Twin, twin, (300.0, 100.0), Env::new(true, 1.0));
+        for _ in 0..4 { rt.frame(0.0); }
+        if built {
+            rt.update(|_, tx| tx.scroll_into_view_in("list", "r40"));
+            for _ in 0..4 { rt.frame(0.0); }
+        }
+        rt.update(|_, tx| tx.scroll_center_in_instant("list", "r40"));
+        for _ in 0..4 { rt.frame(0.0); }
+        let top = |path: &str| rt.elements().into_iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no {path}")).rect[1];
+        let row = top("list/rows/r40") - top("list");
+        assert!((row - 30.0).abs() < 0.5, "the row is centred (built: {built}): its top at {row}");
+    }
+}

@@ -135,7 +135,8 @@ impl<S: 'static> Runtime<S> {
                 let end = (r + 1..self.nodes.len()).find(|&j| self.nodes[j].parent < Some(r)).unwrap_or(self.nodes.len());
                 let usable = |i: usize| !self.subtree_exiting(i);
                 if let Some(i) = (r..end).find(|&i| self.nodes[i].path == *key && usable(i)) { return Some((i, None)); }
-                if let Some(i) = (r + 1..end).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some((i, None)); }
+                // The row itself first: a child keyed like its row isn't what its key names.
+                if let Some(i) = (r..end).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some((i, None)); }
                 if let Some((i, rect)) = (r..end).filter(|&i| usable(i)).find_map(|i| self.highlight_rect(i, key).map(|rect| (i, rect))) { return Some((i, Some(rect))); }
                 Some((r, None))
             }
