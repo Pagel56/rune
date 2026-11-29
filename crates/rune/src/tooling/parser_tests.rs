@@ -37,7 +37,8 @@ fn script_events_answer_a_file_dialog() {
             assert_eq!(public, path);
             path
         }).collect();
-    assert_eq!(kinds, [vec!["/exports/a.json".into()], vec![], vec!["/shots/b.png".into(), "/shots/a.png".into()]]);
+    let p = std::path::PathBuf::from;
+    assert_eq!(kinds, [vec![p("/exports/a.json")], vec![], vec![p("/shots/b.png"), p("/shots/a.png")]]);
 }
 
 #[test]

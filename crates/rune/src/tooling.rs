@@ -314,8 +314,8 @@ pub(crate) enum Kind {
     Menu(String),
     /// Answers the open pop-up menu: an item's id, or `None` to dismiss it.
     PopupMenu(Option<String>),
-    /// Answers the open file dialog: the chosen path, or `None` to cancel it.
-    FileDialog(Option<PathBuf>),
+    /// Answers the open file dialog: the chosen paths in order, or none to cancel it.
+    FileDialog(Vec<PathBuf>),
     Physical(crate::PhysicalInput),
     /// A registered global shortcut, delivered only to its handler.
     Shortcut(crate::Shortcut),
