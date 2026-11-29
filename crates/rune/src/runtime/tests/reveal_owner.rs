@@ -77,3 +77,29 @@ fn a_mark_inside_an_unbuilt_row_names_the_longest_row_key_that_leads_it() {
     for _ in 0..6 { rt.frame(0.0); }
     assert!(offset_at(&rt, "scroll") > 10_000.0, "row folder/file, not row folder: {}", offset_at(&rt, "scroll"));
 }
+
+/// A viewport `left` with an element at path `root/left/items/button` far down, and a viewport
+/// `right` whose list has, far down, a row keyed `root`.
+struct Scoped;
+
+fn scoped(_: &Scoped, _: &mut Cx<Scoped>) -> El {
+    let left = col().key("left").w(150.0).h(100.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key("items").w_full().children((0..30).map(|i| el().key(format!("l{i}")).w_full().h(20.0))).child(el().key("button").w_full().h(20.0)));
+    let key = |i: usize| if i == 500 { "root".to_owned() } else { format!("r{i}") };
+    let right = col().key("right").w(150.0).h(100.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(1000, 20.0,
+            move |_: &Scoped, i| key(i).into(), |_: &Scoped, i| row().h(20.0).child(crate::text(format!("row {i}")))));
+    row().key("root").w_full().child(left).child(right)
+}
+
+#[test]
+fn a_reveal_scoped_to_one_viewport_never_moves_another() {
+    let mut rt = Runtime::new(Scoped, scoped, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    // In `right` the key names row `root` (and a mark inside it); the element at that exact
+    // path is in `left`, outside the scope.
+    rt.update(|_, tx| tx.scroll_into_view_in("right", "root/left/items/button"));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert_eq!(offset_at(&rt, "root/left"), 0.0, "the left viewport stays put");
+    assert!(offset_at(&rt, "root/right") > 5000.0, "the right list showed its row: {}", offset_at(&rt, "root/right"));
+}

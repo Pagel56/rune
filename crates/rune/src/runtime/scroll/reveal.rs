@@ -124,22 +124,36 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Where `target` is built now: its node, and for a highlight its rect `[x0, y0, x1, y1]`.
-    /// A row's node is what the reveal asked for inside it when that is built, else the row.
+    /// A built row is looked in again, and only in it: what the reveal asked for inside it (an
+    /// element at that path, an element or highlight the key names), else the row itself.
     pub(super) fn target_node(&self, target: &Target) -> Option<(usize, Option<[f32; 4]>)> {
         let at = |path: &str| (0..self.nodes.len()).find(|&i| self.nodes[i].path == path && !self.subtree_exiting(i));
         match target {
             Target::Element(path) => at(path).map(|i| (i, None)),
-            Target::Row { list, row, key } => at(key).or_else(|| at(&format!("{list}/{row}"))).map(|i| (i, None)),
+            Target::Row { list, row, key } => {
+                let r = at(&format!("{list}/{row}"))?;
+                let end = (r + 1..self.nodes.len()).find(|&j| self.nodes[j].parent < Some(r)).unwrap_or(self.nodes.len());
+                let usable = |i: usize| !self.subtree_exiting(i);
+                if let Some(i) = (r..end).find(|&i| self.nodes[i].path == *key && usable(i)) { return Some((i, None)); }
+                if let Some(i) = (r + 1..end).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some((i, None)); }
+                if let Some((i, rect)) = (r..end).filter(|&i| usable(i)).find_map(|i| self.highlight_rect(i, key).map(|rect| (i, rect))) { return Some((i, Some(rect))); }
+                Some((r, None))
+            }
             Target::Highlight { path, key } => {
                 let i = at(path)?;
-                let n = &self.nodes[i];
-                let spec = n.text.as_ref()?;
-                let matches: Vec<bool> = spec.highlights.iter().map(|h| h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))).collect();
-                let rect = self.highlight_boxes_in(&self.nodes, i, n.target, 1.0).into_iter().filter(|(k, _)| matches.get(*k).copied().unwrap_or(false))
-                    .map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])?;
-                Some((i, Some(rect)))
+                Some((i, Some(self.highlight_rect(i, key)?)))
             }
         }
+    }
+
+    /// The rect `[x0, y0, x1, y1]` around the highlights `key` names in the text of node `i`.
+    fn highlight_rect(&self, i: usize, key: &str) -> Option<[f32; 4]> {
+        let n = &self.nodes[i];
+        let spec = n.text.as_ref().filter(|t| !t.highlights.is_empty())?;
+        let matches: Vec<bool> = spec.highlights.iter().map(|h| h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))).collect();
+        if !matches.iter().any(|m| *m) { return None; }
+        self.highlight_boxes_in(&self.nodes, i, n.target, 1.0).into_iter().filter(|(k, _)| matches.get(*k).copied().unwrap_or(false))
+            .map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
     }
 
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
