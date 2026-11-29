@@ -865,9 +865,7 @@ impl<S: 'static> Runtime<S> {
         if self.nodes.len() > present_len || !self.flying.is_empty() || landed || self.has_sticky || self.has_raise || self.has_paint_order { self.update_layer_paint_order(); }
         else { self.layer_paint_order.clear(); }
         self.built = false;
-        if !self.virtuals.is_empty() {
-            self.virtuals.retain(|path, _| self.nodes.iter().any(|n| n.path == *path));
-        }
+        self.prune_virtuals();
         self.prune_path_ids();
         self.subscribe_live();
         self.refresh_modal_index();

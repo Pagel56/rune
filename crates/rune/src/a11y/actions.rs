@@ -174,15 +174,13 @@ impl<S: 'static> Runtime<S> {
                 true
             }
             A11yAct::Row { key, focus } => {
+                // Checked again as it runs: a modal may have opened over the list since it was asked.
+                let Some(at) = self.live_virtual_list(&path) else { return false };
+                if !self.allowed(at) || self.subtree_exiting(at) { return false; }
                 if self.virtuals.get(&path).and_then(|v| v.index_of(&key)).is_none() { return false; }
                 log_event!(self, "a11y row {key} of {path}");
-                if focus {
-                    let Some(seek) = self.virtual_row_focus(&path, &key) else { return false };
-                    self.start_virtual_tab(seek, tx);
-                } else {
-                    // By its full path: rows of two lists under one keyed parent can share a key.
-                    tx.scroll_into_view(format!("{path}/{key}"));
-                }
+                let Some(seek) = self.virtual_row_seek(&path, &key, !focus) else { return false };
+                self.start_virtual_tab(seek);
                 true
             }
             A11yAct::Scroll { x, y, pages } => {

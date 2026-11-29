@@ -429,15 +429,16 @@ impl<S: 'static> Runtime<S> {
             if self.link_tab(ev.mods.shift) { return true; }
             self.focus.virtual_tab = Default::default();
             let order = self.tab_candidates();
+            // With nothing focused, Tab goes on from where focus was or the pointer pressed last.
+            let from = self.focus.tab_start().filter(|_| self.defaults.web_focus).and_then(|p| self.nodes.iter().position(|n| n.path == p));
             if order.is_empty() {
-                // Nothing built takes focus, but a virtual list's unbuilt rows may.
-                let Some(seek) = self.virtual_tab_target(None, None, false, ev.mods.shift, &[]) else { return self.active_modal().is_some() };
-                self.start_virtual_tab(seek, tx);
+                // Nothing built takes focus, but a virtual list's unbuilt rows may: on from a press, then round the end.
+                let found = self.virtual_tab_target(from, None, false, ev.mods.shift, &[]).or_else(|| from.and_then(|_| self.virtual_tab_target(from, None, true, ev.mods.shift, &[])));
+                let Some(seek) = found else { return self.active_modal().is_some() };
+                self.start_virtual_tab(seek);
                 return true;
             }
             let current = order.iter().position(|&i| self.focus.is(&self.nodes[i].path));
-            // With nothing focused, Tab goes on from where focus was or the pointer pressed last.
-            let from = self.focus.tab_start().filter(|_| self.defaults.web_focus).and_then(|p| self.nodes.iter().position(|n| n.path == p));
             let next = match (current, from) {
                 (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
                 (Some(i), _) => (i + 1) % order.len(),
@@ -452,7 +453,7 @@ impl<S: 'static> Runtime<S> {
             let wraps = current.is_some_and(|c| if ev.mods.shift { next >= c } else { next <= c });
             // Tab goes on from the focus, or where the pointer pressed last (`Cx::web_focus`).
             if let Some(seek) = self.virtual_tab_target(current.map(|c| order[c]).or(from), Some(order[next]), wraps, ev.mods.shift, &[]) {
-                self.start_virtual_tab(seek, tx);
+                self.start_virtual_tab(seek);
                 return true;
             }
             let path = self.nodes[order[next]].path.clone();

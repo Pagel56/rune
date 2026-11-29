@@ -469,7 +469,7 @@ impl<S: 'static> Runtime<S> {
         #[cfg(debug_assertions)]
         let mut ran_other = ran;
         let mut pointer_hover = false;
-        let mut queue = queue.into_iter();
+        let (mut queue, mut tab_reveals) = (queue.into_iter(), focus::virtual_tab::REVEALS_PER_FRAME);
         while let Some(Queued { action, at }) = queue.next() {
             let _input = crate::input::time::scope(at);
             pointer_hover |= matches!(action, Action::Hover(_));
@@ -497,7 +497,7 @@ impl<S: 'static> Runtime<S> {
                 }
                 if !tx.scroll_to.is_empty() { self.drop_scroll_holds(); }
                 // A Tab into a virtual list's unbuilt rows lands before the next key goes anywhere.
-                self.reveal_rows(&std::mem::take(&mut tx.scroll_to), tx.instant, focus::virtual_tab::REVEALS_PER_FRAME);
+                tab_reveals = tab_reveals.saturating_sub(self.reveal_rows(&std::mem::take(&mut tx.scroll_to), tx.instant, tab_reveals));
                 // Still on its way: this key and the rest wait for a later frame, for the row it lands on.
                 if self.virtual_tab_pending() { let rest: Vec<_> = std::iter::once(Queued { action, at }).chain(queue).collect(); self.queue.prepend(rest); break; }
             }
@@ -600,7 +600,7 @@ impl<S: 'static> Runtime<S> {
         if !scroll_to.is_empty() || destination || follow {
             self.drop_scroll_holds();
         }
-        self.reveal_rows(&scroll_to, tx.instant, focus::virtual_tab::REVEALS_PER_FRAME);
+        self.reveal_rows(&scroll_to, tx.instant, tab_reveals);
         if destination || follow {
             self.step_scroll(0.0);
         }

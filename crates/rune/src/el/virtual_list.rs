@@ -85,9 +85,8 @@ pub(crate) struct VirtualList {
     pub keys_version: Option<u64>,
     /// The visible row range last sent to `El::on_visible_rows`.
     pub reported_visible: Option<Range<usize>>,
-    /// The commit whose view build last found this list, and whether the latest build did: an
-    /// element put at its path in its place keeps the path, not the list.
-    pub built: u64,
+    /// The latest view build found this list: an element put at its path in its place keeps
+    /// the path, not the list.
     pub live: bool,
 }
 

@@ -601,6 +601,14 @@ fn built_and_unbuilt_rows_both_tell_their_place_in_the_whole_list() {
     rt.update(|s, _| s.keys.push("k300".into()));
     for _ in 0..4 { rt.frame(0.0); }
     assert_eq!(place(&rt), (Some(1), Some(301)), "a built row's count follows the list");
+    // And an update, not only a fresh tree, carries the new count to a built row.
+    rt.a11y_activate("Keyed");
+    rt.a11y_update().expect("first update");
+    rt.update(|s, _| s.keys.push("k301".into()));
+    for _ in 0..4 { rt.frame(0.0); }
+    let update = rt.a11y_update().expect("an update");
+    let built = update.nodes.iter().find(|(id, n)| id.0 >> 63 == 0 && n.role() == accesskit::Role::ListItem && n.position_in_set() == Some(0));
+    assert_eq!(built.map(|(_, n)| n.size_of_set()), Some(Some(302)), "the update resends the built first row with the new count");
 }
 
 #[test]
@@ -631,6 +639,12 @@ fn assistive_focus_stays_in_its_row_and_reaches_any_control_in_it() {
     assert_eq!(focused_key(&rt).as_deref(), Some("b-k600"));
 }
 
+/// The scroll offset of the viewport at `path`.
+fn offset_at<S: 'static>(rt: &Runtime<S>, path: &str) -> f64 {
+    let id = rt.nodes.iter().find(|n| n.path == path).unwrap_or_else(|| panic!("no node {path}")).id;
+    rt.scrolls.get(&id).map_or(0.0, |s| s.offset)
+}
+
 /// Two lists with the same row keys, each in its own scroll, under one keyed parent.
 fn twins(s: &Keyed, _: &mut Cx<Keyed>) -> El {
     let scroll = || col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
@@ -649,10 +663,8 @@ fn showing_an_unbuilt_row_scrolls_its_own_list() {
     let second = *rows.iter().max_by_key(|id| id.0 & 0x7FFF_FFFF_0000_0000).unwrap();
     assert!(rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: second, data: None }));
     for _ in 0..6 { rt.frame(0.0); }
-    let mut offsets: Vec<f64> = rt.scrolls.values().map(|s| s.offset).collect();
-    offsets.sort_by(f64::total_cmp);
-    assert_eq!(offsets[0], 0.0, "the first list didn't move");
-    assert!(offsets[1] > 1000.0, "the second list scrolled to its row: {offsets:?}");
+    assert_eq!(offset_at(&rt, "both/#0"), 0.0, "the first list didn't move");
+    assert!(offset_at(&rt, "both/#1") > 1000.0, "the second list scrolled to its row");
 }
 
 #[test]
@@ -730,29 +742,83 @@ fn a_list_replaced_at_its_path_leaves_no_rows_behind() {
     rt.update(|s, _| s.plain = true);
     for _ in 0..4 { rt.frame(0.0); }
     assert!(list_items(&rt.accessibility_tree()).is_empty(), "the plain column in its place has no rows");
+    assert!(find(&rt.accessibility_json(), "rows").unwrap()["setSize"].is_null(), "nor the list's size");
+}
+
+/// A list whose element is a virtual list only until the layout of `anchor` is known: a
+/// second build pass of the same commit puts an empty growth stack at its path.
+struct Passes;
+
+fn passes(_: &Passes, cx: &mut Cx<Passes>) -> El {
+    let rows = col().key("rows").role("list").growth(GrowthSpec::default());
+    let rows = if cx.layout_size("anchor").is_some() { rows } else {
+        rows.virtual_rows(500, 20.0, |_: &Passes, i| format!("r{i}").into(), |_: &Passes, i| row().role("listitem").h(20.0).child(text(format!("Row {i}"))))
+            .virtual_row_label(|_: &Passes, i| format!("Row {i}"))
+    };
+    col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(col().key("anchor").w_full().child(rows))
+}
+
+#[test]
+fn a_list_an_earlier_pass_built_is_gone_when_the_last_pass_replaced_it() {
+    let mut rt = Runtime::new(Passes, passes, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(list_items(&rt.accessibility_tree()).is_empty(), "no rows from the first pass's list");
+}
+
+/// One list that becomes an empty growth stack at the same key when `plain`, and a second
+/// list beside it, each in its own scroll.
+struct Swap { plain: bool }
+
+fn swap(s: &Swap, _: &mut Cx<Swap>) -> El {
+    let one = col().key("one").role("list").growth(GrowthSpec::default());
+    let one = if s.plain { one } else { one.virtual_rows(500, 20.0, |_: &Swap, i| format!("a{i}").into(), |_: &Swap, i| row().role("listitem").h(20.0).child(text(format!("A {i}")))) };
+    let two = col().key("two").role("list").growth(GrowthSpec::default())
+        .virtual_rows(500, 20.0, |_: &Swap, i| format!("z{i}").into(), |_: &Swap, i| row().role("listitem").h(20.0).child(text(format!("Z {i}"))));
+    let scroll = |key: &str| col().key(key).w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
+    col().key("root").w_full().child(scroll("s1").child(one)).child(scroll("s2").child(two))
+}
+
+#[test]
+fn scrolling_another_list_doesnt_bring_back_a_replaced_ones_rows() {
+    let mut rt = Runtime::new(Swap { plain: false }, swap, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    rt.update(|s, _| s.plain = true);
+    // The old rows leave on their exit.
+    for _ in 0..20 { rt.frame(0.1); }
+    let ghosts = |rt: &Runtime<Swap>| rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with('a') && k[1..].parse::<usize>().is_ok()).collect::<Vec<_>>();
+    assert!(ghosts(&rt).is_empty(), "the replaced list's rows left: {:?}", ghosts(&rt));
+    let down = request(&rt, "s2", Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(accesskit::Point { x: 0.0, y: 2000.0 })));
+    assert!(rt.a11y_action(&down));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert!(offset_at(&rt, "root/s2") > 0.0, "the second list scrolled");
+    assert!(ghosts(&rt).is_empty(), "the replaced list's rows stay gone: {:?}", ghosts(&rt));
+    assert!(!list_items(&rt.accessibility_tree()).iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("A "))));
 }
 
 /// Two `virtualize` lists with the same row keys under one keyed parent; each selects a row and
 /// reveals it.
-struct Selected { first: usize, second: usize }
+/// `both`: each list's first row is keyed `both`, as their keyed parent is.
+struct Selected { first: usize, second: usize, both: bool }
 
 fn selected(s: &Selected, _: &mut Cx<Selected>) -> El {
-    let list = |pick: usize| col().growth(GrowthSpec::default()).virtualize(20.0).reveal_selected(true)
-        .children((0..1000).map(move |i| row().key(format!("r{i}")).h(20.0).focus_selected(i == pick).child(text(format!("Row {i}")))));
+    let both = s.both;
+    let list = move |pick: usize| col().growth(GrowthSpec::default()).virtualize(20.0).reveal_selected(true)
+        .children((0..1000).map(move |i| row().key(if both && i == 0 { "both".to_owned() } else { format!("r{i}") }).h(20.0).focus_selected(i == pick).child(text(format!("Row {i}")))));
     let scroll = || col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
     col().key("both").w_full().child(scroll().child(list(s.first))).child(scroll().child(list(s.second)))
 }
 
 #[test]
 fn revealing_a_selected_row_scrolls_its_own_list() {
-    let mut rt = Runtime::new(Selected { first: 0, second: 0 }, selected, (300.0, 200.0), Env::new(true, 1.0));
-    for _ in 0..4 { rt.frame(0.0); }
-    rt.update(|s, _| s.second = 700);
-    for _ in 0..6 { rt.frame(0.0); }
-    let mut offsets: Vec<f64> = rt.scrolls.values().map(|s| s.offset).collect();
-    offsets.sort_by(f64::total_cmp);
-    assert_eq!(offsets[0], 0.0, "the first list didn't move");
-    assert!(offsets[1] > 1000.0, "the second list showed its selected row: {offsets:?}");
+    for both in [false, true] {
+        // With `both`, the first list's row keyed like the lists' parent mustn't take the reveal.
+        let mut rt = Runtime::new(Selected { first: 0, second: 0, both }, selected, (300.0, 200.0), Env::new(true, 1.0));
+        for _ in 0..4 { rt.frame(0.0); }
+        rt.update(|s, _| s.second = 700);
+        for _ in 0..6 { rt.frame(0.0); }
+        assert_eq!(offset_at(&rt, "both/#0"), 0.0, "the first list didn't move (both: {both})");
+        assert!(offset_at(&rt, "both/#1") > 1000.0, "the second list showed its selected row (both: {both})");
+    }
 }
 
 /// A list and, when `open`, a modal over it.
@@ -780,4 +846,20 @@ fn a_row_behind_a_modal_takes_no_action() {
     for _ in 0..4 { rt.frame(0.0); }
     assert!(!rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: row, data: None }));
     assert!(!rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
+}
+
+#[test]
+fn a_row_asked_for_before_a_modal_opened_is_left_alone() {
+    for action in [Ak::ScrollIntoView, Ak::Focus] {
+        let keys = (0..1000).map(|i| format!("k{i}")).collect();
+        let mut rt = Runtime::new(Behind { keyed: Keyed { keys, ..Default::default() }, open: false }, behind, (300.0, 300.0), Env::new(true, 1.0));
+        for _ in 0..4 { rt.frame(0.0); }
+        let row = rt.accessibility_tree().nodes.iter().find(|(_, n)| n.label() == Some("Row k700")).map(|(id, _)| *id).unwrap();
+        // Asked while the list was reachable; the modal opens before the frame that would act.
+        assert!(rt.a11y_action(&ActionRequest { action, target_tree: TreeId::ROOT, target_node: row, data: None }));
+        rt.update(|s, _| s.open = true);
+        for _ in 0..6 { rt.frame(0.0); }
+        assert_eq!(offset_at(&rt, "root/scroller"), 0.0, "the list behind the modal stays put ({action:?})");
+        assert_ne!(focused_key(&rt).as_deref(), Some("b-k700"));
+    }
 }

@@ -108,30 +108,30 @@ impl<S: 'static> Runtime<S> {
             let laid_end = self.scroll_children(s).map(|c| self.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
             Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
         }).or_else(|| {
-            self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| {
-                let v = self.virtuals.get(&n.path)?;
-                // The list's full element path, then the row's key (and maybe more, inside the
-                // row): this list's row exactly, even where the list has no key of its own.
-                // A key may hold `/` itself: the longest key that leads the rest names the row.
-                let exact = key.strip_prefix(n.path.as_str()).and_then(|rest| rest.strip_prefix('/')).and_then(|rest| {
-                    v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))
-                });
-                let index = exact.or_else(|| v.index_of(key)).or_else(|| {
-                    key.rmatch_indices('/').find_map(|(at, _)| {
-                        let (scope, row_key) = (&key[..at], &key[at + 1..]);
-                        let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-                        scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
-                    })
-                }).or_else(|| {
-                    // `"row/mark"` names an element or highlight inside unmounted row `row`.
-                    key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at]))
-                })?;
-                let row_key = &v.keys[index];
-                let top = f64::from(v.top + v.pad_top + v.prefix(index));
-                let height = f64::from(v.height(row_key));
-                let end = f64::from(v.top + v.pad_top + v.prefix(v.keys.len()) + v.pad_bottom);
-                Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
-            }).next()
+            // The list's full element path, then the row's key (and maybe more, inside the row):
+            // that list's row exactly, even where the list has no key of its own, before any
+            // list is matched by the older forms below. A key may hold `/` itself: the longest
+            // key that leads the rest names the row.
+            let exact = |n: &Node, v: &crate::el::virtual_list::VirtualList| key.strip_prefix(n.path.as_str()).and_then(|rest| rest.strip_prefix('/')).and_then(|rest| {
+                v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))
+            });
+            let older = |n: &Node, v: &crate::el::virtual_list::VirtualList| v.index_of(key).or_else(|| {
+                key.rmatch_indices('/').find_map(|(at, _)| {
+                    let (scope, row_key) = (&key[..at], &key[at + 1..]);
+                    let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
+                    scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
+                })
+            }).or_else(|| {
+                // `"row/mark"` names an element or highlight inside unmounted row `row`.
+                key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at]))
+            });
+            let lists = || self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| self.virtuals.get(&n.path).map(|v| (n, v)));
+            let (v, index) = lists().find_map(|(n, v)| exact(n, v).map(|i| (v, i))).or_else(|| lists().find_map(|(n, v)| older(n, v).map(|i| (v, i))))?;
+            let row_key = &v.keys[index];
+            let top = f64::from(v.top + v.pad_top + v.prefix(index));
+            let height = f64::from(v.height(row_key));
+            let end = f64::from(v.top + v.pad_top + v.prefix(v.keys.len()) + v.pad_bottom);
+            Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };
         // Stuck headers cover the viewport's top: land the row below them.

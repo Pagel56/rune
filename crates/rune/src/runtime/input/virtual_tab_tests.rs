@@ -10,6 +10,8 @@ enum Controls {
     From(usize),
     /// Row `n` alone.
     Only(usize),
+    /// Rows `a` and `b`.
+    Pair(usize, usize),
     None,
 }
 
@@ -19,6 +21,7 @@ impl Controls {
             Controls::Every(n) => i % n == 0,
             Controls::From(n) => i >= n,
             Controls::Only(n) => i == n,
+            Controls::Pair(a, b) => i == a || i == b,
             Controls::None => false,
         }
     }
@@ -386,4 +389,60 @@ fn tab_after_a_press_on_plain_content_goes_on_from_there() {
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     for _ in 0..20 { rt.frame(0.0); }
     assert_eq!(focused(&rt), "next", "on from the press, not back into the list above it");
+}
+
+#[test]
+fn a_wrap_inside_one_list_goes_round_to_its_own_first_rows() {
+    // Nothing but the list: its two controls are the whole Tab order, and only one is built.
+    // Within the search budget of each other going round, as Tab looks so far past a window.
+    let mut rt = parts(vec![Part::L('b', 60, Controls::Pair(0, 30), false)]);
+    assert_eq!(tab_parts(&mut rt, false), "b0");
+    assert_eq!(tab_parts(&mut rt, false), "b30");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("b0")), "row 0 isn't built now");
+    assert_eq!(tab_parts(&mut rt, false), "b0", "round the end to the list's first rows, not back to the one built stop");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("b30")), "row 30 isn't built now");
+    assert_eq!(tab_parts(&mut rt, true), "b30", "and back round the start to its last");
+}
+
+/// Two lists whose only controls are in rows not built, plain selectable text between them.
+struct WebLists;
+
+fn web_lists(_: &WebLists, cx: &mut Cx<WebLists>) -> El {
+    cx.web_focus();
+    let list = |name: char| col().key(format!("viewport-{name}")).w_full().h(120.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key(format!("rows-{name}")).w_full().growth(GrowthSpec::default()).virtual_rows(300, 40.0,
+            |_: &WebLists, i| format!("r{i}").into(),
+            move |_: &WebLists, i| { let row = col().w_full().h(40.0); if i == 30 { row.child(button(&format!("{name}{i}"))) } else { row.child(text(format!("row {i}"))) } }));
+    col().key("root").w_full().h_full().child(list('b')).child(text("plain").key("plain").selectable(true).size(200.0, 40.0)).child(list('c'))
+}
+
+#[test]
+fn tab_from_a_press_with_nothing_built_to_focus_goes_on_from_the_press() {
+    let mut rt = Runtime::new(WebLists, web_lists, (300.0, 600.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.ends_with("30"))), "both controls start unbuilt");
+    let (x, y) = rt.find("plain").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    for _ in 0..20 { rt.frame(0.0); }
+    assert_eq!(focused(&rt), "c30", "the list after the press, not the one above it");
+}
+
+#[test]
+fn a_search_with_a_key_behind_it_reveals_a_few_rows_a_frame() {
+    let mut rt = runtime(Rows { lists: vec![(2000, Controls::Every(BUDGET))], edges: false, field: Some(TextEdit::default()), ordered: false });
+    assert_eq!(tab(&mut rt, false), "field");
+    assert_eq!(tab(&mut rt, false), "b0");
+    // Tab on through the rows without a control, and a letter behind it, before one frame.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+    let before = rt.commits;
+    rt.frame(0.0);
+    let commits = rt.commits - before;
+    assert!(commits <= super::REVEALS_PER_FRAME as u64 + 3, "one frame's share of reveals, not the whole search: {commits} commits");
+    settle(&mut rt);
+    assert_eq!(focused(&rt), format!("b{BUDGET}"));
+    assert_eq!(rt.state.field.as_ref().unwrap().text, "", "the letter doesn't reach the field");
 }

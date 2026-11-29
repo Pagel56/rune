@@ -55,6 +55,11 @@ pub(crate) struct Seek {
     searched: Vec<String>,
     /// The move goes round the end of the Tab order, for the lists on the way after this one.
     wraps: bool,
+    /// Gone round the end back into the list it left, to the rows before its window (after it,
+    /// going back): from there it goes to the fallback, never round again.
+    round: bool,
+    /// An assistive client asked to see this row, not to focus in it: once built, it is shown.
+    show: bool,
 }
 
 /// What the frame found of the row a [`Seek`] looks in.
@@ -172,6 +177,8 @@ impl<S: 'static> Runtime<S> {
             };
             // The list nearest `from` in Tab's direction wins.
             let Some((distance, index)) = found else { continue };
+            // Round the end onto this list's own far rows already: not again after them.
+            let round = inside && into && wraps && index == if back { count - 1 } else { 0 };
             if best.as_ref().is_none_or(|(d, _)| distance < *d) {
                 best = Some((distance, Seek {
                     list: path.clone(),
@@ -184,6 +191,8 @@ impl<S: 'static> Runtime<S> {
                     started: self.focus.path().map(str::to_owned),
                     searched: skip.to_vec(),
                     wraps,
+                    round,
+                    show: false,
                 }));
             }
         }
@@ -191,8 +200,9 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Focus going into row `key` of the virtual list at `list` (an assistive client focused
-    /// the row while it wasn't built): any control in that row, and nowhere else.
-    pub(in crate::runtime) fn virtual_row_focus(&self, list: &str, key: &str) -> Option<Seek> {
+    /// the row while it wasn't built): any control in that row, and nowhere else. With `show`,
+    /// the client asked to see the row: it is built and scrolled into view.
+    pub(in crate::runtime) fn virtual_row_seek(&self, list: &str, key: &str, show: bool) -> Option<Seek> {
         self.virtuals.get(list)?.index_of(key)?;
         Some(Seek {
             list: list.to_owned(),
@@ -205,6 +215,8 @@ impl<S: 'static> Runtime<S> {
             started: self.focus.path().map(str::to_owned),
             searched: Vec::new(),
             wraps: false,
+            round: false,
+            show,
         })
     }
 
@@ -224,29 +236,33 @@ impl<S: 'static> Runtime<S> {
         matches!(self.focus.virtual_tab, VirtualTab::Seeking(_))
     }
 
-    /// Begin a Tab into unbuilt virtual rows: reveal the first row to look in;
-    /// [`Self::step_virtual_tab`] looks in it once the frame's reveals have built it.
-    pub(in crate::runtime) fn start_virtual_tab(&mut self, seek: Seek, tx: &mut Tx) {
-        // By its full path: rows of two lists under one keyed parent can share a key.
-        tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, format!("{}/{}", seek.list, seek.key)));
+    /// Begin a Tab into unbuilt virtual rows. [`Self::step_virtual_tab`] reveals the first row
+    /// to look in after the frame commits, so a list a modal now covers is left alone.
+    pub(in crate::runtime) fn start_virtual_tab(&mut self, seek: Seek) {
+        // As any reveal: what held the viewport lets go.
+        self.drop_scroll_holds();
         self.focus.virtual_tab = VirtualTab::Seeking(seek);
         self.dirty = true;
     }
 
     /// Runs `reveals`, then lets a Tab on its way through unbuilt rows look in what they built,
-    /// revealing at most `cap` more rows.
-    pub(in crate::runtime) fn reveal_rows(&mut self, reveals: &[crate::runtime::ScrollReveal], instant: bool, cap: usize) {
+    /// revealing at most `cap` more rows (a frame's share: what's left of it goes on to its next
+    /// call). Returns how many it revealed.
+    pub(in crate::runtime) fn reveal_rows(&mut self, reveals: &[crate::runtime::ScrollReveal], instant: bool, cap: usize) -> usize {
         for r in reveals { self.reveal_row(r, instant); }
-        self.step_virtual_tab(cap);
+        self.step_virtual_tab(cap)
     }
 
     /// Feeds [`step`] what the frame shows of the row a Tab looks in, and carries out what it
-    /// returns, until the Tab lands, waits for a later frame or has revealed `cap` rows.
-    pub(in crate::runtime) fn step_virtual_tab(&mut self, cap: usize) {
+    /// returns, until the Tab lands, waits for a later frame or has revealed `cap` rows; returns
+    /// how many it revealed.
+    pub(in crate::runtime) fn step_virtual_tab(&mut self, cap: usize) -> usize {
+        // The frame's share is spent: the next frame goes on.
+        if cap == 0 { self.dirty |= self.virtual_tab_pending(); return 0; }
         let mut revealed = 0;
         // Each pass looks at one row; budgets, waits and the lists on the way bound them.
         for _ in 0..(BUDGET + WAITS + 2) * (self.virtuals.len() + 1) {
-            let VirtualTab::Seeking(seek) = &self.focus.virtual_tab else { return };
+            let VirtualTab::Seeking(seek) = &self.focus.virtual_tab else { return revealed };
             let event = self.virtual_tab_look(seek);
             // A row an instant reveal didn't build is looked for again on the next frame.
             let waited = event == Event::Unbuilt && matches!(&self.focus.virtual_tab, VirtualTab::Seeking(s) if s.waits > 0);
@@ -256,26 +272,29 @@ impl<S: 'static> Runtime<S> {
                         self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, path), true);
                         revealed += 1;
                     }
-                    Effect::Focus { path, back } => return self.virtual_tab_focus(path, back),
+                    Effect::Focus { path, back } => { self.virtual_tab_focus(path, back); return revealed; }
                     Effect::Done(seek) => {
                         // The search may have moved a window off the fallback: build it again, so
                         // the next list on the way is found up to it, not past it.
                         if let Some(path) = &seek.fallback { self.reveal_element(path); }
+                        // A row an assistive client asked to see: built now, it is shown.
+                        if seek.show { self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, format!("{}/{}", seek.list, seek.key)), true); }
                         // Searched to its end: the next list on the way, else the fallback.
                         if let Some(next) = self.virtual_tab_onward(&seek) {
                             self.focus.virtual_tab = VirtualTab::Seeking(next);
                             continue;
                         }
                         if let Some(path) = seek.fallback { self.virtual_tab_focus(path, seek.back); }
-                        return;
+                        return revealed;
                     }
                 }
             }
             if waited || revealed >= cap {
                 self.dirty = true;
-                return;
+                return revealed;
             }
         }
+        revealed
     }
 
     /// The next list past `seek`'s on the way to its fallback, if one holds unbuilt rows.
@@ -288,19 +307,33 @@ impl<S: 'static> Runtime<S> {
         searched.push(seek.list.clone());
         // Still going round the end only while the fallback lies on the other side of it.
         let wraps = seek.wraps && to.is_some_and(|t| if seek.back { t >= from } else { t <= from });
-        let mut next = self.virtual_tab_target(Some(from), to, wraps, seek.back, &searched)?;
+        let Some(mut next) = self.virtual_tab_target(Some(from), to, wraps, seek.back, &searched) else { return self.virtual_tab_round(seek, li, to) };
         next.started = seek.started.clone();
         next.fallback = seek.fallback.clone();
         Some(next)
     }
 
+    /// Round the end of the Tab order into the list Tab left, when what it goes round to is a
+    /// control built in that list: the rows before its window come first (those after it, going
+    /// back).
+    fn virtual_tab_round(&self, seek: &Seek, li: usize, to: Option<usize>) -> Option<Seek> {
+        if !seek.wraps || seek.round || !to.is_some_and(|t| t > li && t < self.subtree_past(li)) { return None; }
+        let v = self.virtuals.get(&seek.list)?;
+        let index = if seek.back { (v.range.end < v.keys.len()).then(|| v.keys.len() - 1)? } else { (v.range.start > 0).then_some(0)? };
+        Some(Seek { key: v.keys[index].clone(), budget: BUDGET, waits: 0, round: true, ..seek.clone() })
+    }
+
     /// What the frame shows of the row `seek` looks in.
     fn virtual_tab_look(&self, seek: &Seek) -> Event {
         if let Some(now) = self.focus.path() && Some(now) != seek.started.as_deref() { return Event::Cancel; }
+        // Input reaches the list no more (a modal opened over it, it went inert or is leaving).
+        let Some(li) = self.live_virtual_list(&seek.list) else { return Event::Cancel };
+        if !self.allowed(li) || self.subtree_exiting(li) { return Event::Cancel; }
         let Some(v) = self.virtuals.get(&seek.list) else { return Event::Cancel };
         let Some(index) = v.index_of(&seek.key) else { return Event::Cancel };
         let row = format!("{}/{}", seek.list, seek.key);
         let Some(r) = self.nodes.iter().position(|n| n.path == row) else { return Event::Unbuilt };
+        if seek.show { return Event::Built { control: None, next: None }; }
         let end = self.subtree_past(r);
         let found: Vec<usize> = if seek.keyboard {
             self.tab_candidates().into_iter().filter(|&i| i >= r && i < end).collect()
@@ -319,7 +352,9 @@ impl<S: 'static> Runtime<S> {
         let Some(i) = self.nodes.iter().position(|n| n.path == path) else { return };
         if !self.can_focus(i) { return; }
         self.set_focus(Some(path.clone()), true);
-        self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, path), true);
+        self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, path.clone()), true);
+        // The reveal may have committed: the element's place in the nodes moved with it.
+        let Some(i) = self.nodes.iter().position(|n| n.path == path) else { return };
         self.enter_links(i, back);
         // A view that reads focus (a field's `focused`) sees where it landed.
         self.dirty = true;
@@ -349,6 +384,8 @@ impl Seek {
             started: None,
             searched: Vec::new(),
             wraps: false,
+            round: false,
+            show: false,
         }
     }
 }

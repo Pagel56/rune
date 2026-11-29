@@ -160,8 +160,9 @@ impl<S: 'static> Measurement<'_, S> {
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound = if self.fit_height { f32::INFINITY } else { self.viewport.1 };
+        // Only the lists this build finds are lists; another pass of the same commit finds its own.
+        for v in self.virtuals.values_mut() { v.live = false; }
         self.window_tree(&mut root, "", 0, None, tx, force_all, bound, false, None);
-        for v in self.virtuals.values_mut() { v.live = v.built == self.commits; }
         root
     }
 
@@ -266,11 +267,14 @@ impl<S: 'static> Measurement<'_, S> {
             };
             let list = self.committed_node(&path);
             let v = self.virtuals.entry(path.clone()).or_default();
-            v.built = self.commits;
+            v.live = true;
             v.set_estimate(estimate);
             v.scroll_path = scroll_path.to_owned();
             // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
             if self.pass.trusts_estimates() { v.viewport = height; }
+            // The reader is in the list only from its top: one that starts lower in the viewport,
+            // or below it, holds nothing the reader is placed by, so rows put in it push down.
+            let reading = offset >= v.top;
             offset = (offset - v.top).max(0.0);
             let el_pad = el.style.padding();
             v.pad_top = padding(el_pad.top);
@@ -292,7 +296,7 @@ impl<S: 'static> Measurement<'_, S> {
             v.keys_version = version;
             // Most commits keep the same rows; only a change pays for sets of every key.
             let anchor = if same {
-                if pinned { None } else { v.first_visible(offset, |_| true) }
+                if pinned || !reading { None } else { v.first_visible(offset, |_| true) }
             } else {
                 let mut keys: Vec<_> = match &source {
                     Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
@@ -322,7 +326,7 @@ impl<S: 'static> Measurement<'_, S> {
                 let slides = !tx.instant && !tx.settle && !tx.relayout && !self.reduced_motion;
                 let reorder = keys.len() == v.keys.len() && keys.iter().all(|key| v.has(key))
                     && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent == Some(list))));
-                v.set_keys(keys, self.commits, (!pinned && !reorder).then_some(offset))
+                v.set_keys(keys, self.commits, (!pinned && !reorder && reading).then_some(offset))
             };
             v.anchor = anchor;
             v.read_labels(state, el.cold.virtual_rows_version);

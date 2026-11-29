@@ -40,7 +40,7 @@ impl<S: 'static> Runtime<S> {
         self.memo.on_prune(&remap);
         remap.clear();
         self.apply_scratch.remap = remap;
-        self.virtuals.retain(|path, _| self.nodes.iter().any(|n| n.path == *path));
+        self.prune_virtuals();
         self.refresh_modal_index();
         self.flying.retain(|(id, _)| self.node_index.contains_key(id));
         self.has_raise = self.nodes.iter().any(|n| n.vis_flags.raise());
@@ -52,5 +52,14 @@ impl<S: 'static> Runtime<S> {
             self.subscribe_live();
             self.live_dirty &= dirty;
         }
+    }
+
+    /// Forgets the virtual lists gone from the tree, and those the last view build didn't find
+    /// (an element put at a list's path in its place), unless they are leaving with their exit.
+    pub(super) fn prune_virtuals(&mut self) {
+        if self.virtuals.is_empty() { return; }
+        let mut virtuals = std::mem::take(&mut self.virtuals);
+        virtuals.retain(|path, v| self.nodes.iter().position(|n| n.path == *path).is_some_and(|i| v.live || self.subtree_exiting(i)));
+        self.virtuals = virtuals;
     }
 }

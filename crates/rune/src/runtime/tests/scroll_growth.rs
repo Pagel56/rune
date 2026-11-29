@@ -510,3 +510,40 @@ fn rows_regrowing_under_a_shrink_glide_stay_near() {
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert_eq!(rt.state.2, [false], "the regrown end is near, while the rows still collapse to it");
 }
+
+/// Two virtual lists one after the other in one scroll, as a page's sections.
+struct Sections { lower: Vec<String> }
+
+fn sections(s: &Sections, _cx: &mut Cx<Sections>) -> El {
+    use crate::el::{GrowthSpec, ScrollSpec};
+    let upper = col().key("upper").growth(GrowthSpec::default())
+        .virtual_rows(200, 40.0, |_: &Sections, i| format!("u{i}").into(), |_: &Sections, _| col().w_full().h(40.0));
+    let lower = col().key("lower").growth(GrowthSpec::default())
+        .virtual_rows(s.lower.len(), 40.0, |s: &Sections, i| s.lower[i].as_str().into(), |_: &Sections, _| col().w_full().h(40.0));
+    col().key("root").child(col().key("page").h(400.0).w_full().scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().child(upper).child(lower)))
+}
+
+#[test]
+fn rows_put_in_a_list_below_the_view_leave_the_page_where_it_is() {
+    let mut rt = Runtime::new(Sections { lower: (0..50).map(|i| format!("l{i}")).collect() }, sections, (300.0, 400.0), Env::new(true, 2.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let offset = |rt: &Runtime<Sections>| {
+        let id = rt.nodes.iter().find(|n| n.path == "root/page").unwrap().id;
+        rt.scrolls.get(&id).map_or(0.0, |s| s.offset)
+    };
+    // Reading the upper list; the lower one starts far below the view.
+    rt.update(|_, tx| tx.scroll_into_view("u20"));
+    for _ in 0..6 { rt.frame(0.0); }
+    let before = offset(&rt);
+    assert!(before > 0.0);
+    rt.update(|s, _| s.lower.insert(0, "new".into()));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert_eq!(offset(&rt), before, "a row put in a list below the view doesn't move the page");
+    // Reading inside the lower list, a row put above the reader keeps their place.
+    rt.update(|_, tx| tx.scroll_into_view("l30"));
+    for _ in 0..6 { rt.frame(0.0); }
+    let before = offset(&rt);
+    rt.update(|s, _| s.lower.insert(0, "newer".into()));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert!((offset(&rt) - before - 40.0).abs() < 1.0, "the reader in the list stays put: {before} then {}", offset(&rt));
+}
