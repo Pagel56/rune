@@ -270,8 +270,7 @@ impl<S: 'static> Runtime<S> {
                     .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
                 && let Some(r) = self.scroll_reveals.iter_mut().find(|r| r.viewport == nodes[s].path && r.at_end)
             {
-                r.scope = None;
-                r.key = nodes[last].path.clone();
+                r.target = crate::runtime::reveal::Target::Element(nodes[last].path.clone());
             }
             stack.growing = !stack.pending_heights.is_empty()
                 || order.iter().any(|r| self.grows.get(r).is_some_and(|g| g.target > g.h + 1.0 / 128.0));

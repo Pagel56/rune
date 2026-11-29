@@ -37,8 +37,8 @@ pub(super) struct Hold {
 /// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
 /// viewport's subtree moves.
 pub(super) struct Reveal {
-    pub scope: Option<String>,
-    pub key: String,
+    /// What the reveal resolved its key to when it began: the follow-up places this.
+    pub target: super::reveal::Target,
     pub viewport: String,
     pub center: bool,
     /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
@@ -56,6 +56,8 @@ mod tests {
         removed: bool,
         hidden: bool,
         streaming: bool,
+        /// An element keyed `tail` outside the viewport, before it.
+        alias: bool,
     }
 
     fn follow_view(s: &FollowState, _: &mut Cx<FollowState>) -> El {
@@ -64,7 +66,9 @@ mod tests {
             .child(el().key("lead").w_full().h(400.0))
             .child(el().key("grow").w_full().h(s.height).streaming(s.streaming));
         if !s.removed { stack = stack.child(el().key("tail").w_full().h(35.0)); }
-        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+        let scroll = col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack);
+        let root = col().key("root");
+        if s.alias { root.child(el().key("tail").size(10.0, 1.0)).child(scroll) } else { root.child(scroll) }
     }
 
     fn following(keep: bool) -> Runtime<FollowState> {
@@ -79,7 +83,7 @@ mod tests {
     }
 
     fn scroll(rt: &Runtime<FollowState>) -> &ScrollState {
-        &rt.scrolls[&rt.node("scroll").unwrap().id]
+        &rt.scrolls[&rt.node("root/scroll").unwrap().id]
     }
 
     #[test]
@@ -107,7 +111,7 @@ mod tests {
             assert!(!rt.scroll_reveals.is_empty());
             match input {
                 0 => rt.wheel_xy(100.0, 100.0, 0.0, 50.0),
-                1 => { let i = rt.node_index[&rt.node("scroll").unwrap().id]; rt.page_to(i, |_, _, _| 0.0); }
+                1 => { let i = rt.node_index[&rt.node("root/scroll").unwrap().id]; rt.page_to(i, |_, _, _| 0.0); }
                 2 => rt.wheel(100.0, 100.0, 50.0),
                 3 => rt.fling(100.0, 100.0, 100.0),
                 _ => rt.update(|_, tx| { tx.scroll_into_view("tail"); tx.scroll_to_y("scroll", 0.0); }),
@@ -121,6 +125,19 @@ mod tests {
                 assert!((scroll(&rt).offset - offset).abs() < 0.05, "no reveal fights input {input}");
             }
         }
+    }
+
+    #[test]
+    fn a_reveal_keeps_following_its_target_while_its_key_names_something_else_too() {
+        let mut rt = following(false);
+        assert!(!rt.scroll_reveals.is_empty());
+        // For one frame an element outside the viewport, earlier in the tree, has the same key.
+        rt.update(|s, _| s.alias = true);
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.scroll_reveals.is_empty(), "the reveal still has its target in its viewport");
+        rt.update(|s, _| s.alias = false);
+        for _ in 0..240 { rt.frame(1.0 / 120.0); }
+        assert!(scroll(&rt).pinned(), "and lands as before");
     }
 
     #[test]
@@ -606,8 +623,8 @@ impl<S: 'static> Runtime<S> {
             moved = true;
         }
         for r in &self.scroll_reveals {
-            // The same target as the first pass: a row named exactly isn't stood in for.
-            let target = self.reveal_target(r.scope.as_deref(), &r.key).map(|(i, highlight)| match highlight {
+            // The target the first pass resolved, not whatever its key names now.
+            let target = self.target_node(&r.target).map(|(i, highlight)| match highlight {
                 Some([_, y0, _, y1]) => {
                     let scale = self.drawn_scale.get(i).copied().unwrap_or(1.0);
                     let dy = (y0 - self.nodes[i].target[1]) * scale;
@@ -619,7 +636,7 @@ impl<S: 'static> Runtime<S> {
             let Some(s) = self.viewport_of(i).filter(|&s| self.nodes[s].path == r.viewport) else { continue };
             let scale = self.drawn_scale[s];
             if scale <= 1e-4 { continue; }
-            let Some(cover) = self.stuck_cover(&r.viewport, &r.key) else { continue };
+            let Some(cover) = self.stuck_cover(&r.viewport, Some(i)) else { continue };
             let cover = cover / f64::from(scale);
             let rel_top = f64::from((drawn_top - self.drawn[s][1]) / scale) - cover;
             let height = f64::from(drawn_h / scale) + cover;
@@ -693,17 +710,17 @@ impl<S: 'static> Runtime<S> {
     /// Whether reveal `r`'s target element or highlight is mounted in its viewport.
     fn reveal_mounted(&self, r: &Reveal) -> bool {
         let in_viewport = |i: usize| self.viewport_of(i).is_some_and(|s| self.nodes[s].path == r.viewport);
-        self.reveal_target(r.scope.as_deref(), &r.key).is_some_and(|(i, _)| in_viewport(i))
+        self.target_node(&r.target).is_some_and(|(i, _)| in_viewport(i))
     }
 
-    /// What a reveal of row `key` in viewport `path` must leave to stuck headers: `None` when
-    /// the row is, or is inside, a header stuck in view (it shows already), else the height
-    /// stuck headers cover at the viewport's top, which the reveal keeps the row clear of.
-    pub(super) fn stuck_cover(&self, path: &str, key: &str) -> Option<f64> {
+    /// What a reveal in viewport `path` of the node `row` (none while its row isn't built) must
+    /// leave to stuck headers: `None` when that node is, or is inside, a header stuck in view
+    /// (it shows already), else the height stuck headers cover at the viewport's top, which the
+    /// reveal keeps it clear of.
+    pub(super) fn stuck_cover(&self, path: &str, row: Option<usize>) -> Option<f64> {
         if !self.has_sticky || self.stuck.len() != self.nodes.len() || self.drawn.len() != self.nodes.len() { return Some(0.0) }
         let Some(s) = self.nodes.iter().position(|n| n.path == path) else { return Some(0.0) };
         let view = self.drawn[s];
-        let row = self.nodes.iter().position(|n| n.key.as_deref() == Some(key) || n.path == key);
         let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.stuck[p] != 0.0 && self.nodes[p].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left))));
         if let (Some(r), Some(_)) = (row, holder) {
             let d = self.drawn[r];

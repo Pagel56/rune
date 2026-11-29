@@ -23,6 +23,20 @@ impl ScrollReveal {
     }
 }
 
+/// What a reveal resolved its key to, once, by the list or element that owns it. Every pass
+/// (down, across, and the follow-up while rows grow) places this, so a key that also names
+/// something in another list or viewport never moves that one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Target {
+    /// The element at this path.
+    Element(String),
+    /// The highlights `key` names in the text at this path.
+    Highlight { path: String, key: String },
+    /// Row `row` of the virtual list at `list`, built or not; `key` is what was asked for: the
+    /// row's own path, or something inside the row.
+    Row { list: String, row: String, key: String },
+}
+
 /// The offset that centres `[top, top + height)` in the viewport, or that scrolls it into view
 /// from `offset`, before clamping.
 pub(super) fn place(center: bool, offset: f64, top: f64, height: f64, viewport: f64, margin: f64) -> f64 {
@@ -40,12 +54,12 @@ impl<S: 'static> Runtime<S> {
     /// are `instant` when the request's was, or when it glides: the glide then starts back
     /// where the viewport stood and runs to that place, keeping the speed of one already running.
     pub(super) fn reveal_row(&mut self, r: &ScrollReveal, instant: bool) {
-        let (scope, key) = (r.scope.as_deref(), r.key.as_str());
+        let Some(target) = self.resolve_reveal(r.scope.as_deref(), &r.key) else { return };
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
-        let (mut window, was) = self.reveal_row_once(scope, key, r.center, true, instant || glide);
+        let (mut window, was) = self.reveal_row_once(&target, r.center, true, instant || glide);
         for _ in 0..8 {
             if !window { break; }
-            window = self.reveal_row_once(scope, key, r.center, false, instant || glide).0;
+            window = self.reveal_row_once(&target, r.center, false, instant || glide).0;
         }
         if glide && let Some(Was { id, offset: start, glide: v, viewport }) = was
             && let Some(st) = self.scrolls.get_mut(&id)
@@ -62,58 +76,78 @@ impl<S: 'static> Runtime<S> {
                 self.commit(&Tx { instant: true, ..Tx::default() });
             }
         }
-        self.reveal_row_x(scope, key);
+        self.reveal_row_x(&target);
     }
 
-    /// The row of a virtual list in `scope` that `key` names exactly: the list's full element
+    /// The row of a virtual list in `scope` that `key` names exactly: a list's full element
     /// path, then the row's key (and maybe more, inside the row), even where the list has no
-    /// key of its own. A key may hold `/` itself: the longest key that leads the rest names the
-    /// row. With the list's path and the row's index.
-    fn exact_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&str, &crate::el::virtual_list::VirtualList, usize)> {
-        self.nodes.iter().filter(|n| in_scope(&n.path, scope)).find_map(|n| {
+    /// key of its own. Of lists inside one another, the innermost whose path leads the key; a
+    /// row key may hold `/` itself, so the longest that leads the rest names the row.
+    fn exact_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(String, String)> {
+        self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| {
             let v = self.virtual_at(&n.path)?;
             let rest = key.strip_prefix(n.path.as_str())?.strip_prefix('/')?;
-            let index = v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))?;
-            Some((n.path.as_str(), v, index))
-        })
+            let row = if v.index_of(rest).is_some() { rest } else { rest.rmatch_indices('/').map(|(at, _)| &rest[..at]).find(|r| v.index_of(r).is_some())? };
+            Some((n.path.clone(), row.to_owned()))
+        }).max_by_key(|(list, _)| list.len())
     }
 
     /// The row of a virtual list in `scope` that `key` names by the older forms: the row's key,
-    /// keyed scope segments then the row's key, or `"row/mark"` inside unmounted row `row`.
-    fn older_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, usize)> {
+    /// keyed scope segments then the row's key, or `"row/mark"` inside unmounted row `row`
+    /// (the longest row key that leads it).
+    fn older_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(String, String)> {
         self.nodes.iter().filter(|n| in_scope(&n.path, scope)).find_map(|n| {
             let v = self.virtual_at(&n.path)?;
-            let index = v.index_of(key).or_else(|| key.rmatch_indices('/').find_map(|(at, _)| {
-                let (scope, row_key) = (&key[..at], &key[at + 1..]);
-                let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-                scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
-            })).or_else(|| key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at])))?;
-            Some((v, index))
+            let row = if v.index_of(key).is_some() { key } else {
+                key.rmatch_indices('/').find_map(|(at, _)| {
+                    let (scope, row_key) = (&key[..at], &key[at + 1..]);
+                    let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
+                    (scope.rsplit('/').all(|seg| keyed.next() == Some(seg)) && v.index_of(row_key).is_some()).then_some(row_key)
+                }).or_else(|| key.rmatch_indices('/').map(|(at, _)| &key[..at]).find(|r| v.index_of(r).is_some()))?
+            };
+            Some((n.path.clone(), row.to_owned()))
         })
     }
 
-    /// What a reveal of `key` in `scope` lands on, in every pass (down, across, and the
-    /// follow-up while a row grows): an element at exactly that path; else, unless `key` names
-    /// a virtual list's row that isn't built (which nothing else stands in for), the first
-    /// element `key` names, then a highlight (with its rect).
-    pub(super) fn reveal_target(&self, scope: Option<&str>, key: &str) -> Option<(usize, Option<[f32; 4]>)> {
+    /// What a reveal of `key` in `scope` is of, by what owns it: an element at exactly that
+    /// path; else a virtual list's row the key names by the list's full path; else the first
+    /// element `key` names, then the first highlight; else a row by the older forms.
+    pub(super) fn resolve_reveal(&self, scope: Option<&str>, key: &str) -> Option<Target> {
         let usable = |i: usize| !self.subtree_exiting(i) && self.nodes[i].parent.is_none_or(|p| in_scope(&self.nodes[p].path, scope));
-        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].path == key && usable(i)) { return Some((i, None)); }
-        let unbuilt = self.exact_virtual_row(scope, key).is_some_and(|(list, v, i)| {
-            let row = format!("{list}/{}", v.keys[i]);
-            !self.nodes.iter().any(|n| n.path == row)
-        });
-        if unbuilt { return None; }
-        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some((i, None)); }
-        let (i, rect) = self.highlight_target_in(&self.nodes, scope, key)?;
-        (!self.subtree_exiting(i)).then_some((i, Some(rect)))
+        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].path == key && usable(i)) { return Some(Target::Element(self.nodes[i].path.clone())); }
+        if let Some((list, row)) = self.exact_virtual_row(scope, key) { return Some(Target::Row { list, row, key: key.to_owned() }); }
+        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some(Target::Element(self.nodes[i].path.clone())); }
+        if let Some((i, _)) = self.highlight_target_in(&self.nodes, scope, key).filter(|&(i, _)| !self.subtree_exiting(i)) {
+            return Some(Target::Highlight { path: self.nodes[i].path.clone(), key: key.to_owned() });
+        }
+        self.older_virtual_row(scope, key).map(|(list, row)| Target::Row { list, row, key: key.to_owned() })
+    }
+
+    /// Where `target` is built now: its node, and for a highlight its rect `[x0, y0, x1, y1]`.
+    /// A row's node is what the reveal asked for inside it when that is built, else the row.
+    pub(super) fn target_node(&self, target: &Target) -> Option<(usize, Option<[f32; 4]>)> {
+        let at = |path: &str| (0..self.nodes.len()).find(|&i| self.nodes[i].path == path && !self.subtree_exiting(i));
+        match target {
+            Target::Element(path) => at(path).map(|i| (i, None)),
+            Target::Row { list, row, key } => at(key).or_else(|| at(&format!("{list}/{row}"))).map(|i| (i, None)),
+            Target::Highlight { path, key } => {
+                let i = at(path)?;
+                let n = &self.nodes[i];
+                let spec = n.text.as_ref()?;
+                let matches: Vec<bool> = spec.highlights.iter().map(|h| h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))).collect();
+                let rect = self.highlight_boxes_in(&self.nodes, i, n.target, 1.0).into_iter().filter(|(k, _)| matches.get(*k).copied().unwrap_or(false))
+                    .map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])?;
+                Some((i, Some(rect)))
+            }
+        }
     }
 
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
-    fn reveal_row_once(&mut self, scope: Option<&str>, key: &str, center: bool, first: bool, instant: bool) -> (bool, Option<Was>) {
-        let target_node = self.reveal_target(scope, key).map(|(i, highlight)| match highlight {
+    fn reveal_row_once(&mut self, target: &Target, center: bool, first: bool, instant: bool) -> (bool, Option<Was>) {
+        let built = self.target_node(target);
+        let target_node = built.map(|(i, highlight)| match highlight {
             Some([_, y0, _, y1]) => (i, y0, (y1 - y0).max(0.0), false),
             None => (i, self.nodes[i].target[1], self.nodes[i].local.h, true),
         });
@@ -147,7 +181,9 @@ impl<S: 'static> Runtime<S> {
             let laid_end = self.scroll_children(s).map(|c| self.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
             Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
         }).or_else(|| {
-            let (v, index) = self.exact_virtual_row(scope, key).map(|(_, v, i)| (v, i)).or_else(|| self.older_virtual_row(scope, key))?;
+            let Target::Row { list, row, .. } = target else { return None };
+            let v = self.virtual_at(list)?;
+            let index = v.index_of(row)?;
             let row_key = &v.keys[index];
             let top = f64::from(v.top + v.pad_top + v.prefix(index));
             let height = f64::from(v.height(row_key));
@@ -156,7 +192,7 @@ impl<S: 'static> Runtime<S> {
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };
         // Stuck headers cover the viewport's top: land the row below them.
-        let Some(cover) = self.stuck_cover(&path, key) else { return (false, None) };
+        let Some(cover) = self.stuck_cover(&path, built.map(|(i, _)| i)) else { return (false, None) };
         let (top, height) = (top - cover, height + cover);
         let (laid_top, laid_h) = (laid_top - cover, laid_h + cover);
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
@@ -175,8 +211,7 @@ impl<S: 'static> Runtime<S> {
         if first {
             self.scroll_reveals.retain(|r| r.viewport != path);
             self.scroll_reveals.push(sticky::Reveal {
-                scope: scope.map(str::to_owned),
-                key: key.to_owned(),
+                target: target.clone(),
                 viewport: path.clone(),
                 center,
                 at_end,

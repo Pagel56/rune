@@ -891,7 +891,11 @@ fn an_element_keyed_like_another_lists_row_takes_neither_of_its_reveals() {
     let mut rt = Runtime::new(Across { second: 0 }, across, (300.0, 200.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
     rt.update(|s, _| s.second = 700);
-    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    // While the second list follows its row down, the first doesn't move at any frame.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(offset_at(&rt, "both/#0"), 0.0, "the first list doesn't follow down");
+    }
     let x = |path: &str| {
         let id = rt.nodes.iter().find(|n| n.path == path).unwrap().id;
         rt.scrolls.get(&id).map_or(0.0, |s| s.x.offset)
