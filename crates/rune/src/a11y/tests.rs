@@ -588,6 +588,22 @@ fn unbuilt_rows_have_distinct_ids_that_stay_with_their_keys() {
 }
 
 #[test]
+fn built_and_unbuilt_rows_both_tell_their_place_in_the_whole_list() {
+    let mut rt = keyed_runtime(300);
+    let place = |rt: &Runtime<Keyed>| {
+        let tree = rt.accessibility_json();
+        let built = find(&tree, "k0").unwrap();
+        (built["position"].as_u64(), built["setSize"].as_u64())
+    };
+    assert_eq!(place(&rt), (Some(1), Some(300)), "a built row says where it is and of how many");
+    let far = rt.accessibility_tree().nodes.iter().find(|(_, n)| n.label() == Some("Row k299")).map(|(_, n)| n.size_of_set()).unwrap();
+    assert_eq!(far, Some(300), "as a row outside the window does");
+    rt.update(|s, _| s.keys.push("k300".into()));
+    for _ in 0..4 { rt.frame(0.0); }
+    assert_eq!(place(&rt), (Some(1), Some(301)), "a built row's count follows the list");
+}
+
+#[test]
 fn focus_on_an_unbuilt_row_follows_its_key_through_a_reorder() {
     let mut rt = keyed_runtime(1000);
     let row = row_node(&rt, "Row k700");

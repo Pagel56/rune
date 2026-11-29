@@ -365,7 +365,7 @@ impl<S: 'static> Runtime<S> {
             if !w.gone && let Some(role) = self.a11y_role(i) {
                 let id = element_id(n.id);
                 let mut print = mix(self.a11y_print(i, role, &w), content.get(i).copied().unwrap_or(0));
-                if let Some(index) = self.a11y_index_in_list(i) { print = mix(print, index as u64 + 1); }
+                if let Some((index, count)) = self.a11y_place_in_list(i) { print = mix(mix(print, index as u64 + 1), count as u64); }
                 if n.scroll.is_some() && self.scrolls.contains_key(&n.id) { scrollers.push((i, w)); }
                 if let Some((_, size)) = n.a11y.more.as_ref().and_then(|m| m.set) { slots[w.slot].set_size = Some(size); }
                 kids.push((w.slot, id));
@@ -438,7 +438,11 @@ impl<S: 'static> Runtime<S> {
             let mut node = self.a11y_node(i, s.role, &s.walk);
             if let Some(list) = self.virtuals.get(&self.nodes[i].path) { node.set_size_of_set(list.keys.len()); }
             // An app's own place in the set wins over the virtual list's index.
-            if node.position_in_set().is_none() && let Some(index) = self.a11y_index_in_list(i) { node.set_position_in_set(index); }
+            // A built row is placed in the whole list, as the rows outside the window are.
+            if let Some((index, count)) = self.a11y_place_in_list(i) {
+                if node.position_in_set().is_none() { node.set_position_in_set(index); }
+                if node.size_of_set().is_none() { node.set_size_of_set(count); }
+            }
             if let Some(size) = s.set_size { node.set_size_of_set(size); }
             // Its text's lines and links come first, then its element children.
             let mut text = vec![(s.id, node)];
@@ -501,10 +505,10 @@ impl<S: 'static> Runtime<S> {
         node
     }
 
-    /// Row `i`'s index in the virtual list it is a row of.
-    fn a11y_index_in_list(&self, i: usize) -> Option<usize> {
+    /// Row `i`'s index in the virtual list it is a row of, and how many rows that list has.
+    fn a11y_place_in_list(&self, i: usize) -> Option<(usize, usize)> {
         let n = &self.nodes[i];
         let list = self.virtuals.get(&self.nodes[n.parent?].path)?;
-        list.index_of(n.key.as_deref()?)
+        Some((list.index_of(n.key.as_deref()?)?, list.keys.len()))
     }
 }
