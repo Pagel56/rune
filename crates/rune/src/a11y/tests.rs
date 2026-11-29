@@ -732,7 +732,7 @@ fn children(s: &Children, _: &mut Cx<Children>) -> El {
     let rows = col().key("rows").role("list");
     // The column in its place holds what a plain list does when empty: unkeyed text.
     let list = if s.plain {
-        rows.w(150.0).child(text("Empty"))
+        rows.h(150.0).child(text("Empty"))
     } else {
         rows.growth(GrowthSpec::default()).virtualize(20.0)
             .children(s.names.iter().enumerate().map(|(i, _)| row().key(format!("r{i}")).role("listitem").h(20.0).child(text(format!("Row {i}")))))
@@ -770,13 +770,14 @@ fn a_plain_column_in_a_lists_place_springs_to_its_frame() {
     let names = (0..500).map(|i| format!("Name {i}")).collect();
     let mut rt = Runtime::new(Children { names, ..Default::default() }, children, (300.0, 200.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
-    let width = |rt: &Runtime<Children>| rt.presented("rows").unwrap().0[2];
-    assert!(width(&rt) > 250.0, "the list takes the viewport's width");
+    // The list is as tall as its rows; the column in its place is 150 points.
+    let height = |rt: &Runtime<Children>| rt.presented("rows").unwrap().0[3];
+    assert!(height(&rt) > 1000.0, "the list is its rows' height: {}", height(&rt));
     rt.update(|s, _| s.plain = true);
     rt.frame(1.0 / 60.0);
-    assert!(width(&rt) > 151.0, "the column narrows on its spring, not at once: {}", width(&rt));
-    for _ in 0..120 { rt.frame(1.0 / 60.0); }
-    assert!((width(&rt) - 150.0).abs() < 0.5, "and lands: {}", width(&rt));
+    assert!(height(&rt) > 151.0, "the column shrinks on its spring, not at once: {}", height(&rt));
+    for _ in 0..240 { rt.frame(1.0 / 60.0); }
+    assert!((height(&rt) - 150.0).abs() < 0.5, "and lands: {}", height(&rt));
 }
 
 /// A list that is a virtual list while the element `probe` reads short. `tall` makes the probe

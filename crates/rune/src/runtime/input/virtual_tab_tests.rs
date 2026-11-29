@@ -415,19 +415,19 @@ fn a_wrap_goes_round_to_its_own_list_past_another_without_controls() {
 }
 
 /// A list whose row 30 holds a second virtual list, of one row, in its own viewport: the only
-/// stop built there, `b30`, is inside the inner list. Row 0 holds `b0`.
-struct Nest;
+/// stop built there, `b30`, is inside the inner list (keyed by the string held). Row 0 holds `b0`.
+struct Nest(String);
 
 fn nest(_: &Nest, _: &mut Cx<Nest>) -> El {
     col().key("root").w_full().h_full().child(col().key("viewport-b").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false })
         .child(col().key("rows-b").w_full().growth(GrowthSpec::default()).virtual_rows(60, 40.0,
             |_: &Nest, i| format!("r{i}").into(),
-            |_: &Nest, i| {
+            |s: &Nest, i| {
                 let row = col().w_full().h(40.0);
                 match i {
                     0 => row.child(button("b0")),
                     30 => row.child(col().key("viewport-i").w_full().h(40.0).scroll(ScrollSpec { stick_bottom: false })
-                        .child(col().key("rows-i").w_full().growth(GrowthSpec::default()).virtual_rows(1, 40.0,
+                        .child(col().key(s.0.clone()).w_full().growth(GrowthSpec::default()).virtual_rows(1, 40.0,
                             |_: &Nest, _| "only".into(), |_: &Nest, _| col().w_full().h(40.0).child(button("b30"))))),
                     _ => row.child(text(format!("row {i}"))),
                 }
@@ -436,14 +436,15 @@ fn nest(_: &Nest, _: &mut Cx<Nest>) -> El {
 
 #[test]
 fn a_wrap_from_a_list_inside_a_row_goes_round_to_the_outer_lists_first_rows() {
-    // Several runtimes: which list a map gives first changes from one to the next.
-    for _ in 0..8 {
-        let mut rt = Runtime::new(Nest, nest, (300.0, 600.0), Env::new(true, 2.0));
+    // The inner list under several keys: which of the two lists a map gives first depends on
+    // their paths, so some of these give the inner one first.
+    for n in 0..16 {
+        let mut rt = Runtime::new(Nest(format!("rows-{n}")), nest, (300.0, 600.0), Env::new(true, 2.0));
         rt.frame(0.0);
         let mut tab = || { rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() }); for _ in 0..40 { rt.frame(0.0); if rt.focus.virtual_tab == VirtualTab::Idle { break; } } focused(&rt) };
         assert_eq!(tab(), "b0");
         assert_eq!(tab(), "b30");
-        assert_eq!(tab(), "b0", "round to the outer list's first rows, not back into the inner list");
+        assert_eq!(tab(), "b0", "round to the outer list's first rows, not back into the inner list (inner rows-{n})");
     }
 }
 
