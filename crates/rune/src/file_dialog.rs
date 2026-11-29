@@ -71,7 +71,8 @@ pub struct FileDialogs(Backend);
 enum Backend {
     #[cfg(feature = "native-file-dialog")]
     Native,
-    Scripted(Arc<Mutex<VecDeque<ScriptedFileDialog>>>),
+    /// Each expected request's kind and the paths it answers with (none cancels).
+    Scripted(Arc<Mutex<VecDeque<(FileDialogKind, Vec<PathBuf>)>>>),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDialogError(pub String);
@@ -89,6 +90,12 @@ impl FileDialogs {
     #[cfg(feature = "native-file-dialog")]
     pub fn native() -> Self { Self(Backend::Native) }
     pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
+        Self::scripted_paths(responses.into_iter().map(|r| (r.kind, r.path.into_iter().collect())))
+    }
+    /// Like [`scripted`](Self::scripted), with several paths per answer, for `open_many` and
+    /// `Tx::open_files`: each answer's paths come back in the order given (an empty list
+    /// cancels). A one-file dialog answered this way gets the first.
+    pub fn scripted_paths(responses: impl IntoIterator<Item = (FileDialogKind, Vec<PathBuf>)>) -> Self {
         Self(Backend::Scripted(Arc::new(Mutex::new(responses.into_iter().collect()))))
     }
     pub async fn open(&self, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
@@ -109,12 +116,12 @@ impl FileDialogs {
         match &self.0 {
             Backend::Scripted(responses) => {
                 let mut responses = responses.lock().unwrap();
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.kind != kind {
-                    return Err(FileDialogError(format!("expected {:?} dialog, received {kind:?}", response.kind)));
+                let (expected, _) = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
+                if *expected != kind {
+                    return Err(FileDialogError(format!("expected {expected:?} dialog, received {kind:?}")));
                 }
                 let _ = options;
-                Ok(responses.pop_front().unwrap().path.into_iter().collect())
+                Ok(responses.pop_front().unwrap().1)
             }
             #[cfg(feature = "native-file-dialog")]
             Backend::Native => native(kind, options).await,
@@ -577,14 +584,14 @@ mod tests {
         assert_eq!((kind, options.multiple), (FileDialogKind::Open, true));
         assert_eq!(rt.file_dialog_json().unwrap()["multiple"], serde_json::json!(true), "a script can see it takes several");
 
-        rt.resolve_file_dialog_paths(vec!["/shots/b.png".into(), "/shots/a.png".into()]).unwrap();
+        rt.resolve_file_dialog(vec!["/shots/b.png".into(), "/shots/a.png".into()]).unwrap();
         rt.frame(2.0 / 60.0);
         assert_eq!(rt.state.picked, [Ok(vec![PathBuf::from("/shots/b.png"), PathBuf::from("/shots/a.png")])], "every file, in the dialog's order");
 
         rt.pointer_down(10.0, 10.0);
         rt.pointer_up(10.0, 10.0);
         rt.frame(3.0 / 60.0);
-        rt.resolve_file_dialog_paths(Vec::new()).unwrap();
+        rt.resolve_file_dialog(Vec::new()).unwrap();
         rt.frame(4.0 / 60.0);
         assert_eq!(rt.state.picked[1], Ok(Vec::new()), "cancelling answers no files");
     }
@@ -596,9 +603,22 @@ mod tests {
         press(&mut rt);
         assert!(!rt.file_dialog().unwrap().1.multiple, "open_file asks for one file");
         assert!(rt.file_dialog_json().unwrap().get("multiple").is_none());
-        rt.resolve_file_dialog_paths(vec!["/a.json".into(), "/b.json".into()]).unwrap();
+        rt.resolve_file_dialog(vec!["/a.json".into(), "/b.json".into()]).unwrap();
         rt.frame(2.0 / 60.0);
         assert_eq!(rt.state.answers, [Ok(Some("/a.json".into()))]);
+    }
+
+    #[test]
+    fn scripted_paths_answer_several_files_in_the_order_given() {
+        let (b, a) = (PathBuf::from("/fixture/b.png"), PathBuf::from("/fixture/a.png"));
+        let dialogs = FileDialogs::scripted_paths([
+            (FileDialogKind::Open, vec![b.clone(), a.clone()]),
+            (FileDialogKind::Open, vec![b.clone(), a.clone()]),
+            (FileDialogKind::Open, vec![]),
+        ]);
+        assert_eq!(pollster::block_on(dialogs.open_many(FileDialogOptions::default())).unwrap(), vec![b.clone(), a]);
+        assert_eq!(pollster::block_on(dialogs.open(FileDialogOptions::default())).unwrap(), Some(b), "a one-file Open gets the first");
+        assert!(pollster::block_on(dialogs.open_many(FileDialogOptions::default())).unwrap().is_empty());
     }
 
     #[test]

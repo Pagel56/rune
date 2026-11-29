@@ -58,9 +58,9 @@ fn request_options<'a>(kind: FileDialogKind, options: &'a FileDialogOptions, tok
     }
     map
 }
-/// A reply's `uris`, empty when absent or mistyped.
-fn uris(results: &HashMap<String, OwnedVariant>) -> Vec<String> {
-    results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
+/// A reply's `uris`; `None` when absent or mistyped.
+fn uris(results: &HashMap<String, OwnedVariant>) -> Option<Vec<String>> {
+    results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok())
 }
 
 pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> DialogAnswer {
@@ -78,6 +78,8 @@ pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> Di
 
 async fn run(kind: FileDialogKind, options: FileDialogOptions, parent: String, mut reply: oneshot::Sender<DialogAnswer>) {
     let token = format!("rune_file_dialog_{}", TOKEN.fetch_add(1, Ordering::Relaxed));
+    // The portal is asked for several files only by an Open that wants them (`request_options`).
+    let multiple = kind == FileDialogKind::Open && options.multiple;
     let started = tokio::time::timeout(RPC_TIMEOUT, async {
         // No session bus means this desktop cannot supply the portal.
         let conn = tokio::select! {
@@ -114,7 +116,7 @@ async fn run(kind: FileDialogKind, options: FileDialogOptions, parent: String, m
             let result = match response {
                 Some(message) => message.body().deserialize::<(u32, HashMap<String, OwnedVariant>)>()
                     .map_err(|e| FileDialogError(e.to_string()))
-                    .and_then(|(status, results)| outcome(status, &uris(&results))),
+                    .and_then(|(status, results)| outcome(status, uris(&results).as_deref(), multiple)),
                 None => Err(FileDialogError("file dialog portal disconnected".into())),
             };
             let _ = reply.send(result);
@@ -133,11 +135,12 @@ mod tests {
     fn reply_uris_are_read_from_the_results_map() {
         let list = vec!["file:///tmp/a%20b".to_string(), "file:///tmp/c".to_string()];
         let results = HashMap::from([("uris".to_string(), OwnedVariant::try_from(Variant::from(list.clone())).unwrap())]);
-        assert_eq!(uris(&results), list);
-        assert_eq!(outcome(0, &uris(&results)).unwrap(), vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]);
-        assert!(uris(&HashMap::new()).is_empty());
+        assert_eq!(uris(&results), Some(list));
+        assert_eq!(outcome(0, uris(&results).as_deref(), true).unwrap(), vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]);
+        assert!(uris(&HashMap::new()).is_none());
         let mistyped = HashMap::from([("uris".to_string(), OwnedVariant::try_from(Variant::from(7u32)).unwrap())]);
-        assert!(uris(&mistyped).is_empty());
+        assert!(uris(&mistyped).is_none());
+        assert!(outcome(0, uris(&mistyped).as_deref(), true).is_err(), "a choice without readable files is not a cancel");
     }
     #[test]
     fn options_carry_token_filters_folder_and_save_name() {
@@ -150,7 +153,8 @@ mod tests {
         assert!(!open.contains_key("current_name"));
         assert!(!open.contains_key("directory"));
         assert!(!open.contains_key("multiple"), "one file unless asked");
-        let many = request_options(FileDialogKind::Open, &FileDialogOptions { multiple: true, ..options.clone() }, "t5");
+        let several = FileDialogOptions { multiple: true, ..options.clone() };
+        let many = request_options(FileDialogKind::Open, &several, "t5");
         assert_eq!(many.get("multiple"), Some(&Variant::from(true)));
         assert!(!request_options(FileDialogKind::Save, &FileDialogOptions { multiple: true, ..options.clone() }, "t6").contains_key("multiple"),
             "a Save dialog names one file");

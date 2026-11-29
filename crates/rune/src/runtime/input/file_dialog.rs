@@ -8,18 +8,13 @@ impl<S: 'static> Runtime<S> {
         self.file_dialog.pending().map(|d| (d.kind, &d.options))
     }
 
-    /// Answers the file dialog showing as if the user chose `path`, or cancelled with `None`.
-    /// Its callback runs on the next frame. For tests and headless drivers; native dialogs
-    /// answer themselves.
-    pub fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), FileDialogError> {
-        self.resolve_file_dialog_paths(path.into_iter().collect())
-    }
-
-    /// Answers the file dialog showing as if the user chose `paths`, in that order (empty
-    /// cancels). A one-file dialog's callback gets the first. For tests and headless drivers.
-    pub fn resolve_file_dialog_paths(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), FileDialogError> {
+    /// Answers the file dialog showing as if the user chose `paths`, in that order; none
+    /// cancels. Takes one path as `Some(path)` (or `None` to cancel) and several as a `Vec`.
+    /// A one-file dialog's callback gets the first. Its callback runs on the next frame. For
+    /// tests and headless drivers; native dialogs answer themselves.
+    pub fn resolve_file_dialog(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) -> Result<(), FileDialogError> {
         let id = self.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?.id;
-        self.answer_file_dialog(id, Ok(paths));
+        self.answer_file_dialog(id, Ok(paths.into_iter().collect()));
         Ok(())
     }
 

@@ -38,10 +38,15 @@ pub(super) fn path_bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The `Response` signal: 0 is a choice, 1 a cancelled dialog, 2 a dialog that ended another
-/// way (for example closed with its parent), which is also no choice.
-pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Vec<PathBuf>, FileDialogError> {
+/// way (for example closed with its parent), which is also no choice. A choice must name its
+/// files (`uris` missing, mistyped or empty is an error, never a cancel). A dialog that asked
+/// for one file reads only the first, as before several could be asked for.
+pub(super) fn outcome(status: u32, uris: Option<&[String]>, multiple: bool) -> Result<Vec<PathBuf>, FileDialogError> {
     match status {
-        0 => uris.iter().map(|uri| uri_path(uri)).collect(),
+        0 => match uris {
+            Some(list) if !list.is_empty() => list.iter().take(if multiple { list.len() } else { 1 }).map(|uri| uri_path(uri)).collect(),
+            _ => Err(FileDialogError("file dialog portal answered a choice without its files".into())),
+        },
         1 | 2 => Ok(Vec::new()),
         n => Err(FileDialogError(format!("file dialog portal response {n}"))),
     }
@@ -79,15 +84,19 @@ mod tests {
     fn uris(list: &[&str]) -> Vec<String> { list.iter().map(|s| (*s).into()).collect() }
     #[test]
     fn chosen_uris_become_percent_decoded_paths() {
-        assert_eq!(outcome(0, &uris(&["file:///home/a/My%20Export%20%E5%BD%95.csv"])).unwrap(),
+        assert_eq!(outcome(0, Some(&uris(&["file:///home/a/My%20Export%20%E5%BD%95.csv"])), false).unwrap(),
             vec![PathBuf::from("/home/a/My Export 录.csv")]);
         // Several chosen files, as a multiple Open gives them, all kept in the portal's order.
-        assert_eq!(outcome(0, &uris(&["file://localhost/tmp/a%2fb", "file:///tmp/second"])).unwrap(),
+        assert_eq!(outcome(0, Some(&uris(&["file://localhost/tmp/a%2fb", "file:///tmp/second"])), true).unwrap(),
             vec![PathBuf::from("/tmp/a/b"), PathBuf::from("/tmp/second")]);
-        assert_eq!(outcome(0, &uris(&["file://LOCALHOST/tmp/a"])).unwrap(), vec![PathBuf::from("/tmp/a")]);
-        assert!(outcome(0, &[]).unwrap().is_empty());
+        assert_eq!(outcome(0, Some(&uris(&["file://LOCALHOST/tmp/a"])), false).unwrap(), vec![PathBuf::from("/tmp/a")]);
+        // A choice that names no files is an error, not a cancel.
+        assert!(outcome(0, Some(&[]), true).is_err());
+        assert!(outcome(0, None, true).is_err());
         // One bad URI among several refuses the whole answer rather than dropping a file silently.
-        assert!(outcome(0, &uris(&["file:///tmp/a", "https://example.com/b"])).is_err());
+        assert!(outcome(0, Some(&uris(&["file:///tmp/a", "https://example.com/b"])), true).is_err());
+        // A one-file dialog reads only its first file: a bad one after it changes nothing.
+        assert_eq!(outcome(0, Some(&uris(&["file:///tmp/a", "https://example.com/b"])), false).unwrap(), vec![PathBuf::from("/tmp/a")]);
         // A malformed or truncated escape stays literal.
         assert_eq!(uri_path("file:///tmp/100%").unwrap(), PathBuf::from("/tmp/100%"));
         assert_eq!(uri_path("file:///tmp/1%2").unwrap(), PathBuf::from("/tmp/1%2"));
@@ -99,9 +108,9 @@ mod tests {
     }
     #[test]
     fn cancelled_or_ended_dialog_is_no_choice() {
-        assert!(outcome(1, &uris(&["file:///tmp/a"])).unwrap().is_empty());
-        assert!(outcome(2, &[]).unwrap().is_empty());
-        assert!(outcome(3, &[]).is_err());
+        assert!(outcome(1, Some(&uris(&["file:///tmp/a"])), true).unwrap().is_empty());
+        assert!(outcome(2, None, false).unwrap().is_empty());
+        assert!(outcome(3, None, false).is_err());
     }
     #[test]
     fn filters_folders_and_parents_use_portal_formats() {

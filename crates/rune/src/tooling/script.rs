@@ -225,13 +225,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             }
             "menu-cancel" => out.push(Ev { t, kind: Kind::PopupMenu(None), pos: Pos::Rel(0.0, 0.0) }),
             "file-dialog" => {
-                let paths: Vec<std::path::PathBuf> = match (e["path"].as_str(), e["paths"].as_array()) {
-                    (Some(path), None) => vec![path.into()],
-                    (None, Some(list)) if !list.is_empty() => list.iter()
-                        .map(|p| p.as_str().map(Into::into).unwrap_or_else(|| die("file-dialog \"paths\" are strings")))
-                        .collect(),
-                    _ => die("file-dialog needs a \"path\" or a non-empty \"paths\" list (file-dialog-cancel cancels)"),
-                };
+                let paths = file_dialog_paths(&e).unwrap_or_else(|why| die(why));
                 out.push(Ev { t, kind: Kind::FileDialog(paths), pos: Pos::Rel(0.0, 0.0) });
             }
             "file-dialog-cancel" => out.push(Ev { t, kind: Kind::FileDialog(Vec::new()), pos: Pos::Rel(0.0, 0.0) }),
@@ -276,4 +270,34 @@ pub(crate) fn parse_files(e: &Value, t: f64, out: &mut Vec<Ev>) -> bool {
         out.push(Ev { t: t + hover, kind: Kind::Files(FileStep::Drop(paths)), pos });
     }
     true
+}
+
+/// A `file-dialog` event's choice: exactly one of `"path"` (a string) or `"paths"` (a
+/// non-empty list of strings). Which keys are present is checked before their values.
+fn file_dialog_paths(e: &serde_json::Value) -> Result<Vec<std::path::PathBuf>, &'static str> {
+    match (e.get("path"), e.get("paths")) {
+        (Some(_), Some(_)) => Err("file-dialog takes \"path\" or \"paths\", not both"),
+        (Some(path), None) => path.as_str().map(|p| vec![p.into()]).ok_or("file-dialog \"path\" is a string"),
+        (None, Some(list)) => {
+            let list = list.as_array().ok_or("file-dialog \"paths\" is a list")?;
+            if list.is_empty() { return Err("file-dialog \"paths\" is empty (file-dialog-cancel cancels)"); }
+            list.iter().map(|p| p.as_str().map(Into::into).ok_or("file-dialog \"paths\" are strings")).collect()
+        }
+        (None, None) => Err("file-dialog needs a \"path\" or a \"paths\" list (file-dialog-cancel cancels)"),
+    }
+}
+
+#[cfg(test)]
+mod file_dialog_event_tests {
+    use super::file_dialog_paths;
+    use serde_json::json;
+    #[test]
+    fn a_file_dialog_event_names_one_key_with_a_good_value() {
+        assert_eq!(file_dialog_paths(&json!({"path": "/a"})).unwrap(), vec![std::path::PathBuf::from("/a")]);
+        assert_eq!(file_dialog_paths(&json!({"paths": ["/b", "/a"]})).unwrap(), vec![std::path::PathBuf::from("/b"), "/a".into()]);
+        for bad in [json!({"path": "a", "paths": 42}), json!({"path": null, "paths": ["a"]}), json!({"paths": []}),
+                    json!({"paths": ["a", 3]}), json!({"paths": "a"}), json!({"path": 7}), json!({})] {
+            assert!(file_dialog_paths(&bad).is_err(), "{bad} was taken");
+        }
+    }
 }
