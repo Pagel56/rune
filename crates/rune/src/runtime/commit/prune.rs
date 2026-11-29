@@ -54,6 +54,12 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// The virtual list at `path`, if the latest view build found one there: until the commit
+    /// prunes it, a list an element replaced at the same path is still kept, and isn't this.
+    pub(in crate::runtime) fn virtual_at(&self, path: &str) -> Option<&crate::el::virtual_list::VirtualList> {
+        self.virtuals.get(path).filter(|v| v.live)
+    }
+
     /// Forgets the virtual lists gone from the tree, and those the last view build didn't find
     /// (an element put at a list's path in its place), unless they are leaving with their exit.
     pub(super) fn prune_virtuals(&mut self) {

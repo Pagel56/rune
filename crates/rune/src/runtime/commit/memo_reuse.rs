@@ -102,7 +102,7 @@ impl<S: 'static> Runtime<S> {
             }
             let mut scene_rect = r_new.local;
             if !self.virtuals.is_empty()
-                && let Some(v) = r_new.parent.and_then(|p| self.virtuals.get(&nodes[p].path))
+                && let Some(v) = r_new.parent.and_then(|p| self.virtual_at(&nodes[p].path))
             {
                 scene_rect.y -= v.before;
             }
@@ -111,7 +111,7 @@ impl<S: 'static> Runtime<S> {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         let mut sr = first_sib.local;
                         if !self.virtuals.is_empty()
-                            && let Some(v) = self.virtuals.get(&nodes[p].path)
+                            && let Some(v) = self.virtual_at(&nodes[p].path)
                         {
                             sr.y -= v.before;
                         }
@@ -125,7 +125,7 @@ impl<S: 'static> Runtime<S> {
                 && self.scene.is_resting_at(r_new.id, scene_rect)
                 && (self.stacks.is_empty() || self.reorder_jump(nodes, span.new_start) == 0.0)
                 && (self.virtuals.is_empty()
-                    || !r_new.parent.and_then(|p| self.virtuals.get(&nodes[p].path)).is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
+                    || !r_new.parent.and_then(|p| self.virtual_at(&nodes[p].path)).is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
 
             if !root_clean && !self.flying.is_empty() {
                 continue;

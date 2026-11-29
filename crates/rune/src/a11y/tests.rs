@@ -668,6 +668,25 @@ fn showing_an_unbuilt_row_scrolls_its_own_list() {
 }
 
 #[test]
+fn two_rows_asked_for_before_one_frame_are_both_shown() {
+    let keys = (0..1000).map(|i| format!("k{i}")).collect();
+    let mut rt = Runtime::new(Keyed { keys, ..Default::default() }, twins, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let row = |rt: &Runtime<Keyed>, label: &str, second: bool| {
+        let tree = rt.accessibility_tree();
+        let ids = tree.nodes.iter().filter(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id);
+        if second { ids.max_by_key(|id| id.0 & 0x7FFF_FFFF_0000_0000) } else { ids.min_by_key(|id| id.0 & 0x7FFF_FFFF_0000_0000) }.unwrap()
+    };
+    let (first, second) = (row(&rt, "Row k700", false), row(&rt, "Row k800", true));
+    for node in [first, second] {
+        assert!(rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: node, data: None }));
+    }
+    for _ in 0..6 { rt.frame(0.0); }
+    assert!(offset_at(&rt, "both/#0") > 1000.0, "the first list showed its row");
+    assert!(offset_at(&rt, "both/#1") > 1000.0, "and the second its own");
+}
+
+#[test]
 fn reading_the_tree_between_a_model_change_and_a_frame_is_safe() {
     let mut rt = keyed_runtime(300);
     rt.update(|s, _| { s.keys.truncate(10); });
@@ -711,8 +730,9 @@ struct Children { names: Vec<String>, version: u64, plain: bool }
 
 fn children(s: &Children, _: &mut Cx<Children>) -> El {
     let rows = col().key("rows").role("list");
+    // The column in its place holds what a plain list does when empty: unkeyed text.
     let list = if s.plain {
-        rows
+        rows.child(text("Empty"))
     } else {
         rows.growth(GrowthSpec::default()).virtualize(20.0)
             .children(s.names.iter().enumerate().map(|(i, _)| row().key(format!("r{i}")).role("listitem").h(20.0).child(text(format!("Row {i}")))))
@@ -807,22 +827,27 @@ fn scrolling_another_list_doesnt_bring_back_a_replaced_ones_rows() {
 
 /// Two `virtualize` lists with the same row keys under one keyed parent; each selects a row and
 /// reveals it.
-/// `both`: each list's first row is keyed `both`, as their keyed parent is.
-struct Selected { first: usize, second: usize, both: bool }
+/// `both`: each list's first row is keyed `both`, as their keyed parent is. `literal`: the
+/// first list's second row is keyed with the second list's full path to its row r700.
+struct Selected { first: usize, second: usize, both: bool, literal: bool }
 
 fn selected(s: &Selected, _: &mut Cx<Selected>) -> El {
-    let both = s.both;
-    let list = move |pick: usize| col().growth(GrowthSpec::default()).virtualize(20.0).reveal_selected(true)
-        .children((0..1000).map(move |i| row().key(if both && i == 0 { "both".to_owned() } else { format!("r{i}") }).h(20.0).focus_selected(i == pick).child(text(format!("Row {i}")))));
+    let (both, literal) = (s.both, s.literal);
+    let list = move |pick: usize, first: bool| col().growth(GrowthSpec::default()).virtualize(20.0).reveal_selected(true)
+        .children((0..1000).map(move |i| {
+            let key = if both && i == 0 { "both".to_owned() } else if literal && first && i == 1 { "both/#1/#0/r700".to_owned() } else { format!("r{i}") };
+            row().key(key).h(20.0).focus_selected(i == pick).child(text(format!("Row {i}")))
+        }));
     let scroll = || col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
-    col().key("both").w_full().child(scroll().child(list(s.first))).child(scroll().child(list(s.second)))
+    col().key("both").w_full().child(scroll().child(list(s.first, true))).child(scroll().child(list(s.second, false)))
 }
 
 #[test]
 fn revealing_a_selected_row_scrolls_its_own_list() {
-    for both in [false, true] {
-        // With `both`, the first list's row keyed like the lists' parent mustn't take the reveal.
-        let mut rt = Runtime::new(Selected { first: 0, second: 0, both }, selected, (300.0, 200.0), Env::new(true, 1.0));
+    for (both, literal) in [(false, false), (true, false), (false, true)] {
+        // With `both`, the first list's row keyed like the lists' parent mustn't take the reveal;
+        // with `literal`, nor its row keyed with the second list's full path to the row.
+        let mut rt = Runtime::new(Selected { first: 0, second: 0, both, literal }, selected, (300.0, 200.0), Env::new(true, 1.0));
         for _ in 0..4 { rt.frame(0.0); }
         rt.update(|s, _| s.second = 700);
         for _ in 0..6 { rt.frame(0.0); }

@@ -404,6 +404,16 @@ fn a_wrap_inside_one_list_goes_round_to_its_own_first_rows() {
     assert_eq!(tab_parts(&mut rt, true), "b30", "and back round the start to its last");
 }
 
+#[test]
+fn a_wrap_goes_round_to_its_own_list_past_another_without_controls() {
+    // After the list with the two controls, one with rows not built and nothing to focus.
+    let mut rt = parts(vec![Part::L('b', 60, Controls::Pair(0, 30), false), Part::L('c', 300, Controls::None, false)]);
+    assert_eq!(tab_parts(&mut rt, false), "b0");
+    assert_eq!(tab_parts(&mut rt, false), "b30");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("b0")), "row 0 isn't built now");
+    assert_eq!(tab_parts(&mut rt, false), "b0", "round the end, past the list without controls, to the first list's first rows");
+}
+
 /// Two lists whose only controls are in rows not built, plain selectable text between them.
 struct WebLists;
 

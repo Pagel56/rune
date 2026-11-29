@@ -118,6 +118,8 @@ impl<S: 'static> Measurement<'_, S> {
     pub(super) fn measure_virtuals(&mut self, nodes: &[Node], settle: bool) -> bool {
         let mut retry = false;
         for (path, v) in self.virtuals.iter_mut() {
+            // A list the latest build didn't find: what is at its path now isn't its rows.
+            if !v.live { continue; }
             let Some((ci, _)) = nodes.iter().enumerate().find(|(_, n)| n.path == *path) else { continue };
             for n in nodes.iter().filter(|n| n.parent == Some(ci)) {
                 v.set_height(n.key.as_deref().unwrap(), n.local.h);

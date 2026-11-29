@@ -58,8 +58,6 @@ pub(crate) struct Seek {
     /// Gone round the end back into the list it left, to the rows before its window (after it,
     /// going back): from there it goes to the fallback, never round again.
     round: bool,
-    /// An assistive client asked to see this row, not to focus in it: once built, it is shown.
-    show: bool,
 }
 
 /// What the frame found of the row a [`Seek`] looks in.
@@ -192,7 +190,6 @@ impl<S: 'static> Runtime<S> {
                     searched: skip.to_vec(),
                     wraps,
                     round,
-                    show: false,
                 }));
             }
         }
@@ -200,9 +197,8 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Focus going into row `key` of the virtual list at `list` (an assistive client focused
-    /// the row while it wasn't built): any control in that row, and nowhere else. With `show`,
-    /// the client asked to see the row: it is built and scrolled into view.
-    pub(in crate::runtime) fn virtual_row_seek(&self, list: &str, key: &str, show: bool) -> Option<Seek> {
+    /// the row while it wasn't built): any control in that row, and nowhere else.
+    pub(in crate::runtime) fn virtual_row_focus(&self, list: &str, key: &str) -> Option<Seek> {
         self.virtuals.get(list)?.index_of(key)?;
         Some(Seek {
             list: list.to_owned(),
@@ -216,7 +212,6 @@ impl<S: 'static> Runtime<S> {
             searched: Vec::new(),
             wraps: false,
             round: false,
-            show,
         })
     }
 
@@ -250,7 +245,27 @@ impl<S: 'static> Runtime<S> {
     /// call). Returns how many it revealed.
     pub(in crate::runtime) fn reveal_rows(&mut self, reveals: &[crate::runtime::ScrollReveal], instant: bool, cap: usize) -> usize {
         for r in reveals { self.reveal_row(r, instant); }
+        self.show_virtual_rows();
         self.step_virtual_tab(cap)
+    }
+
+    /// An assistive client asks to see row `key` of the virtual list at `list`: shown after
+    /// the frame commits, with any others asked for, if input still reaches the list then.
+    pub(in crate::runtime) fn show_virtual_row(&mut self, list: String, key: String) {
+        self.drop_scroll_holds();
+        self.focus.virtual_shows.push((list, key));
+        self.dirty = true;
+    }
+
+    /// Shows the rows asked for since the last frame whose lists input still reaches (a modal
+    /// may have opened over one since).
+    fn show_virtual_rows(&mut self) {
+        for (list, key) in std::mem::take(&mut self.focus.virtual_shows) {
+            let Some(li) = self.live_virtual_list(&list) else { continue };
+            if !self.allowed(li) || self.subtree_exiting(li) || self.virtuals.get(&list).and_then(|v| v.index_of(&key)).is_none() { continue; }
+            // By its full path: rows of two lists under one keyed parent can share a key.
+            self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, format!("{list}/{key}")), true);
+        }
     }
 
     /// Feeds [`step`] what the frame shows of the row a Tab looks in, and carries out what it
@@ -277,8 +292,6 @@ impl<S: 'static> Runtime<S> {
                         // The search may have moved a window off the fallback: build it again, so
                         // the next list on the way is found up to it, not past it.
                         if let Some(path) = &seek.fallback { self.reveal_element(path); }
-                        // A row an assistive client asked to see: built now, it is shown.
-                        if seek.show { self.reveal_row(&crate::runtime::ScrollReveal::into_view(None, format!("{}/{}", seek.list, seek.key)), true); }
                         // Searched to its end: the next list on the way, else the fallback.
                         if let Some(next) = self.virtual_tab_onward(&seek) {
                             self.focus.virtual_tab = VirtualTab::Seeking(next);
@@ -307,7 +320,7 @@ impl<S: 'static> Runtime<S> {
         searched.push(seek.list.clone());
         // Still going round the end only while the fallback lies on the other side of it.
         let wraps = seek.wraps && to.is_some_and(|t| if seek.back { t >= from } else { t <= from });
-        let Some(mut next) = self.virtual_tab_target(Some(from), to, wraps, seek.back, &searched) else { return self.virtual_tab_round(seek, li, to) };
+        let Some(mut next) = self.virtual_tab_target(Some(from), to, wraps, seek.back, &searched) else { return self.virtual_tab_round(seek, to) };
         next.started = seek.started.clone();
         next.fallback = seek.fallback.clone();
         Some(next)
@@ -315,12 +328,18 @@ impl<S: 'static> Runtime<S> {
 
     /// Round the end of the Tab order into the list Tab left, when what it goes round to is a
     /// control built in that list: the rows before its window come first (those after it, going
-    /// back).
-    fn virtual_tab_round(&self, seek: &Seek, li: usize, to: Option<usize>) -> Option<Seek> {
-        if !seek.wraps || seek.round || !to.is_some_and(|t| t > li && t < self.subtree_past(li)) { return None; }
-        let v = self.virtuals.get(&seek.list)?;
+    /// back), whatever lists were searched on the way round.
+    fn virtual_tab_round(&self, seek: &Seek, to: Option<usize>) -> Option<Seek> {
+        if !seek.wraps || seek.round { return None; }
+        let t = to?;
+        let (path, li) = self.virtuals.keys().find_map(|path| {
+            let li = self.live_virtual_list(path)?;
+            (t > li && t < self.subtree_past(li) && self.allowed(li)).then(|| (path, li))
+        })?;
+        if self.subtree_exiting(li) { return None; }
+        let v = self.virtuals.get(path)?;
         let index = if seek.back { (v.range.end < v.keys.len()).then(|| v.keys.len() - 1)? } else { (v.range.start > 0).then_some(0)? };
-        Some(Seek { key: v.keys[index].clone(), budget: BUDGET, waits: 0, round: true, ..seek.clone() })
+        Some(Seek { list: path.clone(), key: v.keys[index].clone(), budget: BUDGET, waits: 0, round: true, ..seek.clone() })
     }
 
     /// What the frame shows of the row `seek` looks in.
@@ -333,7 +352,6 @@ impl<S: 'static> Runtime<S> {
         let Some(index) = v.index_of(&seek.key) else { return Event::Cancel };
         let row = format!("{}/{}", seek.list, seek.key);
         let Some(r) = self.nodes.iter().position(|n| n.path == row) else { return Event::Unbuilt };
-        if seek.show { return Event::Built { control: None, next: None }; }
         let end = self.subtree_past(r);
         let found: Vec<usize> = if seek.keyboard {
             self.tab_candidates().into_iter().filter(|&i| i >= r && i < end).collect()
@@ -385,7 +403,6 @@ impl Seek {
             searched: Vec::new(),
             wraps: false,
             round: false,
-            show: false,
         }
     }
 }

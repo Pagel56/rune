@@ -65,6 +65,9 @@ pub(crate) struct FocusState {
     pub(crate) modality: Modality,
     /// A Tab on its way through a virtual list's rows that aren't built.
     pub(crate) virtual_tab: super::focus::virtual_tab::VirtualTab,
+    /// Rows of virtual lists, by list path and row key, that assistive clients asked to see
+    /// before the frame; each is shown after it commits, if input still reaches its list.
+    pub(crate) virtual_shows: Vec<(String, String)>,
 }
 
 impl FocusState {

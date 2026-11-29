@@ -88,7 +88,7 @@ impl<S: 'static> Runtime<S> {
 
         // What drew nothing last frame has no exit to show (`unseen_presence.rs`).
         let any_gone = self.nodes.iter().any(|o| !self.node_index.contains_key(&o.id));
-        let any_replaced = self.virtuals.values().any(crate::el::virtual_list::VirtualList::replaced_view);
+        let any_replaced = self.virtuals.values().filter(|v| v.live).any(crate::el::virtual_list::VirtualList::replaced_view);
         let drew_nothing = if any_gone || any_replaced { self.drew_nothing() } else { Vec::new() };
         let unseen_ids: HashSet<NodeId> = if self.virtuals.is_empty() || drew_nothing.is_empty() { HashSet::default() } else {
             self.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id).collect()
@@ -106,9 +106,9 @@ impl<S: 'static> Runtime<S> {
             // whose size springs too, the two springs carry them past their slots.
             // So does a reveal in this commit for rows new to the stack: rows inserted above an
             // anchored first row and revealed at once land whole instead of growing from zero.
-            let revealing = self.virtuals.get(&nodes[c].path)
+            let revealing = self.virtual_at(&nodes[c].path)
                 .is_some_and(|v| self.scroll_reveals.iter().any(|r| r.viewport == v.scroll_path));
-            let revealed_now = self.virtuals.get(&nodes[c].path).is_some_and(|v| {
+            let revealed_now = self.virtual_at(&nodes[c].path).is_some_and(|v| {
                 tx.scroll_to.iter().any(|r| {
                     nodes.iter().enumerate().find(|(_, n)| n.named(&r.key)
                         && n.parent.is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
@@ -119,7 +119,7 @@ impl<S: 'static> Runtime<S> {
                         })
                 })
             });
-            let reader = self.virtuals.get(&nodes[c].path)
+            let reader = self.virtual_at(&nodes[c].path)
                 .filter(|v| !self.keeps.iter().any(|k| k.viewport == v.scroll_path))
                 .and_then(|v| self.path_ids.get(&v.scroll_path))
                 .and_then(|id| self.scrolls.get(id)).is_some_and(|s| !s.pinned());
@@ -139,7 +139,7 @@ impl<S: 'static> Runtime<S> {
             // nothing, or any row when the change keeps none the reader could see (a filter),
             // leaves no space to close: the list's anchor already holds what shows (`set_keys`),
             // and the space would only push the rows the change brings in down, out of view.
-            let list = self.virtuals.get(&nodes[c].path);
+            let list = self.virtual_at(&nodes[c].path);
             let is_virtual = list.is_some();
             let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
             let (mut opened, mut shut) = (Vec::new(), Vec::new());
@@ -332,7 +332,7 @@ impl<S: 'static> Runtime<S> {
             let id = nodes[i].id;
             let mut scene_rect = nodes[i].local;
             let parent_virtual = if has_virtuals {
-                nodes[i].parent.and_then(|p| self.virtuals.get(&nodes[p].path))
+                nodes[i].parent.and_then(|p| self.virtual_at(&nodes[p].path))
             } else {
                 None
             };

@@ -179,7 +179,11 @@ impl<S: 'static> Runtime<S> {
                 if !self.allowed(at) || self.subtree_exiting(at) { return false; }
                 if self.virtuals.get(&path).and_then(|v| v.index_of(&key)).is_none() { return false; }
                 log_event!(self, "a11y row {key} of {path}");
-                let Some(seek) = self.virtual_row_seek(&path, &key, !focus) else { return false };
+                if !focus {
+                    self.show_virtual_row(path, key);
+                    return true;
+                }
+                let Some(seek) = self.virtual_row_focus(&path, &key) else { return false };
                 self.start_virtual_tab(seek);
                 true
             }
