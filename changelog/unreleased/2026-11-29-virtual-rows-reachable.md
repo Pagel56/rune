@@ -6,7 +6,7 @@
   item with its place in the list and no box until it is built, named by the new
   `El::virtual_row_label` (read at layout when the keys or `El::virtual_rows_version` change),
   and focusing, clicking or asking to see one builds the row (focusing moves into a control of
-  that row). Trees of virtual lists now have these extra row nodes, so tests that count a
-  list's nodes see them.
+  that row). A built row tells its place and the list's size as an unbuilt one does. Trees of
+  virtual lists now have these extra row nodes, so tests that count a list's nodes see them.
   `Tx::scroll_into_view` also takes a virtual list's full element path followed by a row's key,
   which names that list's row even where the list itself has no key.
