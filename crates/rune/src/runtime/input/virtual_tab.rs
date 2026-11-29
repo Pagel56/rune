@@ -128,7 +128,7 @@ impl<S: 'static> Runtime<S> {
     /// positive `tab_index` come before everything else, as they do in Tab order. Lists outside
     /// an open modal and those in `skip` are passed over. `None` when the move passes no
     /// unbuilt rows.
-    pub(super) fn virtual_tab_target(&self, from: Option<usize>, to: Option<usize>, wraps: bool, back: bool, skip: &[String]) -> Option<Seek> {
+    pub(in crate::runtime) fn virtual_tab_target(&self, from: Option<usize>, to: Option<usize>, wraps: bool, back: bool, skip: &[String]) -> Option<Seek> {
         let n = self.nodes.len() as isize;
         let place = |i: usize| if self.nodes[i].focus.order > 0 { -1 } else { i as isize };
         // Nothing focused: Tab starts before everything, Shift+Tab after it.
@@ -192,7 +192,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Focus going into row `key` of the virtual list at `list` (an assistive client focused
     /// the row while it wasn't built): any control in that row, and nowhere else.
-    pub(super) fn virtual_row_focus(&self, list: &str, key: &str) -> Option<Seek> {
+    pub(in crate::runtime) fn virtual_row_focus(&self, list: &str, key: &str) -> Option<Seek> {
         self.virtuals.get(list)?.index_of(key)?;
         Some(Seek {
             list: list.to_owned(),
@@ -210,8 +210,8 @@ impl<S: 'static> Runtime<S> {
 
     /// The node of the virtual list at `path`, while it is one: a growth stack whose children
     /// are rows of the list (an element put at the same path in its place isn't).
-    pub(super) fn live_virtual_list(&self, path: &str) -> Option<usize> {
-        let v = self.virtuals.get(path)?;
+    pub(in crate::runtime) fn live_virtual_list(&self, path: &str) -> Option<usize> {
+        let v = self.virtuals.get(path).filter(|v| v.live)?;
         let i = self.nodes.iter().position(|node| node.path == path)?;
         let rows = self.nodes.iter().enumerate().skip(i + 1).take_while(|(_, n)| n.parent >= Some(i))
             .filter(|(_, n)| n.parent == Some(i));
@@ -220,13 +220,13 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// A Tab on its way through unbuilt rows that hasn't landed yet.
-    pub(super) fn virtual_tab_pending(&self) -> bool {
+    pub(in crate::runtime) fn virtual_tab_pending(&self) -> bool {
         matches!(self.focus.virtual_tab, VirtualTab::Seeking(_))
     }
 
     /// Begin a Tab into unbuilt virtual rows: reveal the first row to look in;
     /// [`Self::step_virtual_tab`] looks in it once the frame's reveals have built it.
-    pub(super) fn start_virtual_tab(&mut self, seek: Seek, tx: &mut Tx) {
+    pub(in crate::runtime) fn start_virtual_tab(&mut self, seek: Seek, tx: &mut Tx) {
         // By its full path: rows of two lists under one keyed parent can share a key.
         tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, format!("{}/{}", seek.list, seek.key)));
         self.focus.virtual_tab = VirtualTab::Seeking(seek);
@@ -235,14 +235,14 @@ impl<S: 'static> Runtime<S> {
 
     /// Runs `reveals`, then lets a Tab on its way through unbuilt rows look in what they built,
     /// revealing at most `cap` more rows.
-    pub(super) fn reveal_rows(&mut self, reveals: &[crate::runtime::ScrollReveal], instant: bool, cap: usize) {
+    pub(in crate::runtime) fn reveal_rows(&mut self, reveals: &[crate::runtime::ScrollReveal], instant: bool, cap: usize) {
         for r in reveals { self.reveal_row(r, instant); }
         self.step_virtual_tab(cap);
     }
 
     /// Feeds [`step`] what the frame shows of the row a Tab looks in, and carries out what it
     /// returns, until the Tab lands, waits for a later frame or has revealed `cap` rows.
-    pub(super) fn step_virtual_tab(&mut self, cap: usize) {
+    pub(in crate::runtime) fn step_virtual_tab(&mut self, cap: usize) {
         let mut revealed = 0;
         // Each pass looks at one row; budgets, waits and the lists on the way bound them.
         for _ in 0..(BUDGET + WAITS + 2) * (self.virtuals.len() + 1) {
@@ -352,3 +352,7 @@ impl Seek {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "virtual_tab_tests.rs"]
+mod tests;

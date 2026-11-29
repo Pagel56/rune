@@ -161,6 +161,7 @@ impl<S: 'static> Measurement<'_, S> {
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound = if self.fit_height { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, bound, false, None);
+        for v in self.virtuals.values_mut() { v.live = v.built == self.commits; }
         root
     }
 
@@ -265,6 +266,7 @@ impl<S: 'static> Measurement<'_, S> {
             };
             let list = self.committed_node(&path);
             let v = self.virtuals.entry(path.clone()).or_default();
+            v.built = self.commits;
             v.set_estimate(estimate);
             v.scroll_path = scroll_path.to_owned();
             // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.

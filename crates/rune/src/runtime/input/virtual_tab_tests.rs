@@ -1,4 +1,4 @@
-use super::virtual_tab::{BUDGET, Effect, Event, Seek, VirtualTab, step};
+use super::{BUDGET, Effect, Event, Seek, VirtualTab, step};
 use crate::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, text, text_input};
 
 /// Which rows of a test list hold a control.
@@ -361,7 +361,7 @@ fn a_view_that_reads_focus_sees_where_tab_landed() {
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("label-editing 30")), "the view ran again with the field focused");
 }
 
-/// Two buttons around plain text, a list above them, focus following the pointer.
+/// A list, then selectable plain text and a button after it, focus following the pointer.
 struct Web;
 
 fn web_view(_: &Web, cx: &mut Cx<Web>) -> El {
@@ -371,7 +371,7 @@ fn web_view(_: &Web, cx: &mut Cx<Web>) -> El {
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(500, 40.0,
                 |_: &Web, i| format!("r{i}").into(),
                 |_: &Web, i| col().w_full().h(40.0).child(button(&format!("b{i}"))))))
-        .child(text("plain").key("plain").size(200.0, 40.0))
+        .child(text("plain").key("plain").selectable(true).size(200.0, 40.0))
         .child(button("next"))
 }
 

@@ -2,6 +2,10 @@
 use super::*;
 use crate::edit::Key;
 
+/// Tab into a virtual list's rows that are not built yet.
+#[path = "virtual_tab.rs"]
+pub(super) mod virtual_tab;
+
 /// Groups whose items stack vertically: only Up and Down move between them.
 const VERTICAL_ROLES: [&str; 4] = ["menu", "listbox", "list", "tree"];
 /// Groups that move to the item whose label the user types.

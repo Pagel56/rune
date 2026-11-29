@@ -497,7 +497,7 @@ impl<S: 'static> Runtime<S> {
                 }
                 if !tx.scroll_to.is_empty() { self.drop_scroll_holds(); }
                 // A Tab into a virtual list's unbuilt rows lands before the next key goes anywhere.
-                self.reveal_rows(&std::mem::take(&mut tx.scroll_to), tx.instant, virtual_tab::REVEALS_PER_FRAME);
+                self.reveal_rows(&std::mem::take(&mut tx.scroll_to), tx.instant, focus::virtual_tab::REVEALS_PER_FRAME);
                 // Still on its way: this key and the rest wait for a later frame, for the row it lands on.
                 if self.virtual_tab_pending() { let rest: Vec<_> = std::iter::once(Queued { action, at }).chain(queue).collect(); self.queue.prepend(rest); break; }
             }
@@ -600,7 +600,7 @@ impl<S: 'static> Runtime<S> {
         if !scroll_to.is_empty() || destination || follow {
             self.drop_scroll_holds();
         }
-        self.reveal_rows(&scroll_to, tx.instant, virtual_tab::REVEALS_PER_FRAME);
+        self.reveal_rows(&scroll_to, tx.instant, focus::virtual_tab::REVEALS_PER_FRAME);
         if destination || follow {
             self.step_scroll(0.0);
         }
