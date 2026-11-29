@@ -219,7 +219,9 @@ fn virtual_lists_report_their_size_and_rows_their_place() {
     assert_eq!(rows["setSize"], 10_000);
     let first = find(&tree, "row-0").unwrap();
     assert_eq!((first["position"].as_u64(), first["name"].as_str()), (Some(1), Some("Entry 0")));
-    assert!(count(&tree) < 400, "only mounted rows: {}", count(&tree));
+    // Every row is a node: the mounted ones with their content, the rest as rows alone.
+    assert_eq!(rows["children"].as_array().unwrap().len(), 10_000, "a node per row");
+    assert!(count(&tree) < 10_000 + 400, "unbuilt rows are single nodes: {}", count(&tree));
     let scroller = find(&tree, "scroller").unwrap();
     assert_eq!(scroller["role"], "scroll-view");
     assert!(states(scroller).contains(&"clips") && actions(scroller).contains(&"scroll-down"));
@@ -439,4 +441,327 @@ fn updates_report_structure_and_motion_beyond_accesskit_events() {
     rt.frame(1.0 / 60.0);
     assert!(rt.a11y_update().is_some(), "a scroll sends its viewport");
     assert!(rt.a11y_changes().moved, "a scroll moves boxes");
+}
+
+
+/// A list whose rows each hold a button `b{i}`, named for assistive technology while unbuilt.
+fn list_with_controls(s: &List, _: &mut Cx<List>) -> El {
+    col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+        col().key("rows").role("list").growth(GrowthSpec::default()).virtual_rows(s.rows, 20.0,
+            |_: &List, i| format!("row-{i}").into(),
+            |_: &List, i| row().role("listitem").h(20.0).child(crate::el().key(format!("b{i}")).size(20.0, 20.0).focusable(true).role("button").label(format!("Open {i}"))))
+            .virtual_row_label(|_: &List, i| format!("Entry {i}")),
+    )
+}
+
+fn list_items(tree: &accesskit::TreeUpdate) -> Vec<(accesskit::NodeId, &accesskit::Node)> {
+    tree.nodes.iter().filter(|(_, n)| n.role() == Role::ListItem).map(|(id, n)| (*id, n)).collect()
+}
+
+#[test]
+fn every_row_of_a_virtual_list_is_in_the_tree_in_order() {
+    let mut rt = Runtime::new(List { rows: 1000 }, list_with_controls, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let tree = rt.accessibility_tree();
+    let items = list_items(&tree);
+    let mut places: Vec<usize> = items.iter().filter_map(|(_, n)| n.position_in_set()).collect();
+    places.sort_unstable();
+    assert_eq!(places, (0..1000).collect::<Vec<_>>(), "each row once, in its place");
+    assert!(items.iter().all(|(_, n)| n.size_of_set() == Some(1000) || n.position_in_set().is_some()));
+    let last = items.iter().find(|(_, n)| n.position_in_set() == Some(999)).unwrap().1;
+    assert_eq!(last.label(), Some("Entry 999"), "an unbuilt row goes by its label");
+    assert!(last.supports_action(Ak::Focus) && last.supports_action(Ak::ScrollIntoView));
+    // The list's children run in row order: built rows sit between the unbuilt ones.
+    let by_id: std::collections::HashMap<_, _> = tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    let list = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("rows")).unwrap().1;
+    let order: Vec<usize> = list.children().iter().filter_map(|c| by_id[c].position_in_set()).collect();
+    assert_eq!(order, (0..1000).collect::<Vec<_>>());
+}
+
+#[test]
+fn focusing_an_unbuilt_row_builds_it_and_focuses_its_control() {
+    let mut rt = Runtime::new(List { rows: 1000 }, list_with_controls, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let tree = rt.accessibility_tree();
+    let (row, node) = list_items(&tree).into_iter().find(|(_, n)| n.position_in_set() == Some(700)).unwrap();
+    assert!(node.author_id().is_none(), "row 700 isn't built yet");
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    for _ in 0..4 { rt.frame(0.0); }
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("b700"));
+    // Asking only to see a row builds and shows it, without moving focus into it.
+    let tree = rt.accessibility_tree();
+    let (row, _) = list_items(&tree).into_iter().find(|(_, n)| n.position_in_set() == Some(20)).unwrap();
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("b20")));
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_ne!(focused.as_deref(), Some("b20"));
+}
+
+#[test]
+fn an_update_after_scrolling_sends_only_the_rows_that_changed() {
+    let mut rt = Runtime::new(List { rows: 1000 }, list_with_controls, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    rt.a11y_activate("List");
+    let full = rt.a11y_update().expect("first update").nodes.len();
+    assert!(full > 1000);
+    let down = request(&rt, "scroller", Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(accesskit::Point { x: 0.0, y: 2000.0 })));
+    rt.a11y_action(&down);
+    for _ in 0..4 { rt.frame(0.0); }
+    let update = rt.a11y_update().expect("scrolled");
+    assert!(update.nodes.len() < 200, "only rows that mounted or left, not the list: {} of {full}", update.nodes.len());
+}
+
+#[test]
+fn ten_thousand_rows_build_their_tree_in_bounded_time() {
+    super::a11y_tree::CHECK_SENT.set(false);
+    let mut rt = Runtime::new(List { rows: 10_000 }, list_with_controls, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    rt.a11y_activate("List");
+    let start = std::time::Instant::now();
+    let full = rt.a11y_update().expect("first update").nodes.len();
+    let first = start.elapsed();
+    rt.invalidate();
+    rt.frame(0.0);
+    let start = std::time::Instant::now();
+    let _ = rt.a11y_update();
+    let again = start.elapsed();
+    super::a11y_tree::CHECK_SENT.set(true);
+    eprintln!("10k rows: first tree {first:?} ({full} nodes), a commit's update {again:?}");
+    assert!(full > 10_000);
+    assert!(first.as_millis() < 3000 && again.as_millis() < 3000, "first {first:?}, again {again:?}");
+}
+
+/// Rows keyed by `keys`, each with a button `b-{key}` except those in `bare`; `quiet` rows'
+/// buttons take no Tab (`tab_index(-1)`). Labels count their calls.
+#[derive(Default)]
+struct Keyed {
+    keys: Vec<String>,
+    bare: Vec<String>,
+    quiet: Vec<String>,
+    label_calls: std::cell::Cell<usize>,
+}
+
+fn keyed_list(s: &Keyed) -> El {
+    col().role("list").growth(GrowthSpec::default()).virtual_rows(s.keys.len(), 20.0,
+        |s: &Keyed, i| s.keys[i].as_str().into(),
+        |s: &Keyed, i| {
+            let key = &s.keys[i];
+            let row = row().role("listitem").h(20.0);
+            if s.bare.contains(key) { return row.child(text(format!("Text {key}"))); }
+            let button = crate::el().key(format!("b-{key}")).size(20.0, 20.0).focusable(true).role("button");
+            row.child(if s.quiet.contains(key) { button.tab_index(-1) } else { button })
+        })
+        .virtual_row_label(|s: &Keyed, i| { s.label_calls.set(s.label_calls.get() + 1); format!("Row {}", s.keys[i]) })
+}
+
+fn keyed(s: &Keyed, _: &mut Cx<Keyed>) -> El {
+    col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(keyed_list(s).key("rows"))
+}
+
+fn keyed_runtime(n: usize) -> Runtime<Keyed> {
+    let keys = (0..n).map(|i| format!("k{i}")).collect();
+    let mut rt = Runtime::new(Keyed { keys, ..Default::default() }, keyed, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    rt
+}
+
+fn row_node(rt: &Runtime<Keyed>, label: &str) -> accesskit::NodeId {
+    rt.accessibility_tree().nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id).unwrap_or_else(|| panic!("no node {label}"))
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+#[test]
+fn unbuilt_rows_have_distinct_ids_that_stay_with_their_keys() {
+    let mut rt = keyed_runtime(500);
+    let tree = rt.accessibility_tree();
+    let ids: std::collections::HashSet<_> = list_items(&tree).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), list_items(&tree).len(), "no two rows share an id");
+    let before = row_node(&rt, "Row k400");
+    rt.update(|s, _| s.keys.reverse());
+    for _ in 0..4 { rt.frame(0.0); }
+    assert_eq!(row_node(&rt, "Row k400"), before, "a row keeps its id when the list reorders");
+}
+
+#[test]
+fn focus_on_an_unbuilt_row_follows_its_key_through_a_reorder() {
+    let mut rt = keyed_runtime(1000);
+    let row = row_node(&rt, "Row k700");
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    // The list reorders before the frame that carries the focus out.
+    rt.update(|s, _| s.keys.rotate_left(10));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert_eq!(focused_key(&rt).as_deref(), Some("b-k700"));
+}
+
+#[test]
+fn assistive_focus_stays_in_its_row_and_reaches_any_control_in_it() {
+    let mut rt = keyed_runtime(1000);
+    rt.update(|s, _| { s.bare = vec!["k500".into()]; s.quiet = vec!["k600".into()]; });
+    for _ in 0..4 { rt.frame(0.0); }
+    // A row without a control: focus doesn't wander to the next row's.
+    let row = row_node(&rt, "Row k500");
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert_ne!(focused_key(&rt).as_deref(), Some("b-k501"));
+    // A control Tab skips (`tab_index(-1)`) still takes an assistive client's focus.
+    let row = row_node(&rt, "Row k600");
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    for _ in 0..6 { rt.frame(0.0); }
+    assert_eq!(focused_key(&rt).as_deref(), Some("b-k600"));
+}
+
+/// Two lists with the same row keys, each in its own scroll, under one keyed parent.
+fn twins(s: &Keyed, _: &mut Cx<Keyed>) -> El {
+    let scroll = || col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
+    col().key("both").w_full().child(scroll().child(keyed_list(s))).child(scroll().child(keyed_list(s)))
+}
+
+#[test]
+fn showing_an_unbuilt_row_scrolls_its_own_list() {
+    let keys = (0..1000).map(|i| format!("k{i}")).collect();
+    let mut rt = Runtime::new(Keyed { keys, ..Default::default() }, twins, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let tree = rt.accessibility_tree();
+    // The second list's row k700: the later of the two nodes so named.
+    let rows: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.label() == Some("Row k700")).map(|(id, _)| *id).collect();
+    assert_eq!(rows.len(), 2);
+    let second = *rows.iter().max_by_key(|id| id.0 & 0x7FFF_FFFF_0000_0000).unwrap();
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: second, data: None }));
+    for _ in 0..6 { rt.frame(0.0); }
+    let mut offsets: Vec<f64> = rt.scrolls.values().map(|s| s.offset).collect();
+    offsets.sort_by(f64::total_cmp);
+    assert_eq!(offsets[0], 0.0, "the first list didn't move");
+    assert!(offsets[1] > 1000.0, "the second list scrolled to its row: {offsets:?}");
+}
+
+#[test]
+fn reading_the_tree_between_a_model_change_and_a_frame_is_safe() {
+    let mut rt = keyed_runtime(300);
+    rt.update(|s, _| { s.keys.truncate(10); });
+    // The labels were read at layout for the rows then; nothing calls them with the new model.
+    let tree = rt.accessibility_tree();
+    assert!(!list_items(&tree).is_empty());
+    rt.frame(0.0);
+    assert_eq!(list_items(&rt.accessibility_tree()).len(), 10);
+}
+
+#[test]
+fn a_focus_change_reads_no_labels_again() {
+    let mut rt = keyed_runtime(5000);
+    rt.a11y_activate("List");
+    rt.a11y_update();
+    let calls = rt.state.label_calls.get();
+    assert!(calls >= 5000, "labels read once at layout: {calls}");
+    rt.key(crate::KeyEvent { key: crate::Key::Tab, mods: Default::default() });
+    for _ in 0..4 { rt.frame(0.0); }
+    rt.a11y_update();
+    assert_eq!(rt.state.label_calls.get(), calls, "a focus move reads no row's label");
+}
+
+#[test]
+fn a_full_path_reveal_finds_a_key_that_holds_a_slash() {
+    let mut keys: Vec<String> = (0..1000).map(|i| format!("k{i}")).collect();
+    keys[600] = "folder".into();
+    keys[900] = "folder/file".into();
+    let mut rt = Runtime::new(Keyed { keys, ..Default::default() }, keyed, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    let list = rt.virtuals.keys().next().unwrap().clone();
+    rt.update(|_, tx| tx.scroll_into_view(format!("{list}/folder/file")));
+    for _ in 0..4 { rt.frame(0.0); }
+    let range = rt.virtuals[&list].range.clone();
+    assert!(range.contains(&900) && !range.contains(&600), "row 900 (folder/file), not 600 (folder): {range:?}");
+}
+
+/// A `virtualize` list whose rows are its children, labelled by `names`; `version` bumps.
+#[derive(Default)]
+struct Children { names: Vec<String>, version: u64, plain: bool }
+
+fn children(s: &Children, _: &mut Cx<Children>) -> El {
+    let rows = col().key("rows").role("list");
+    let list = if s.plain {
+        rows
+    } else {
+        rows.growth(GrowthSpec::default()).virtualize(20.0)
+            .children(s.names.iter().enumerate().map(|(i, _)| row().key(format!("r{i}")).role("listitem").h(20.0).child(text(format!("Row {i}")))))
+            .virtual_rows_version(s.version)
+            .virtual_row_label(|s: &Children, i| s.names[i].clone())
+    };
+    col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+}
+
+#[test]
+fn a_virtualize_list_reads_its_labels_again_on_a_version_bump() {
+    let names = (0..500).map(|i| format!("Name {i}")).collect();
+    let mut rt = Runtime::new(Children { names, ..Default::default() }, children, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label() == Some("Name 400")));
+    rt.update(|s, _| { s.names[400] = "Renamed".into(); s.version += 1; });
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.label() == Some("Renamed")), "the bump read the label again");
+}
+
+#[test]
+fn a_list_replaced_at_its_path_leaves_no_rows_behind() {
+    let names = (0..500).map(|i| format!("Name {i}")).collect();
+    let mut rt = Runtime::new(Children { names, ..Default::default() }, children, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(list_items(&rt.accessibility_tree()).len() >= 500);
+    rt.update(|s, _| s.plain = true);
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(list_items(&rt.accessibility_tree()).is_empty(), "the plain column in its place has no rows");
+}
+
+/// Two `virtualize` lists with the same row keys under one keyed parent; each selects a row and
+/// reveals it.
+struct Selected { first: usize, second: usize }
+
+fn selected(s: &Selected, _: &mut Cx<Selected>) -> El {
+    let list = |pick: usize| col().growth(GrowthSpec::default()).virtualize(20.0).reveal_selected(true)
+        .children((0..1000).map(move |i| row().key(format!("r{i}")).h(20.0).focus_selected(i == pick).child(text(format!("Row {i}")))));
+    let scroll = || col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false });
+    col().key("both").w_full().child(scroll().child(list(s.first))).child(scroll().child(list(s.second)))
+}
+
+#[test]
+fn revealing_a_selected_row_scrolls_its_own_list() {
+    let mut rt = Runtime::new(Selected { first: 0, second: 0 }, selected, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    rt.update(|s, _| s.second = 700);
+    for _ in 0..6 { rt.frame(0.0); }
+    let mut offsets: Vec<f64> = rt.scrolls.values().map(|s| s.offset).collect();
+    offsets.sort_by(f64::total_cmp);
+    assert_eq!(offsets[0], 0.0, "the first list didn't move");
+    assert!(offsets[1] > 1000.0, "the second list showed its selected row: {offsets:?}");
+}
+
+/// A list and, when `open`, a modal over it.
+#[derive(Default)]
+struct Behind { keyed: Keyed, open: bool }
+
+fn behind(s: &Behind, _: &mut Cx<Behind>) -> El {
+    let list = col().role("list").growth(GrowthSpec::default()).virtual_rows(s.keyed.keys.len(), 20.0,
+        |s: &Behind, i| s.keyed.keys[i].as_str().into(),
+        |s: &Behind, i| row().role("listitem").h(20.0).child(crate::el().key(format!("b-{}", s.keyed.keys[i])).size(20.0, 20.0).focusable(true).role("button")))
+        .virtual_row_label(|s: &Behind, i| format!("Row {}", s.keyed.keys[i]));
+    let mut root = col().key("root").w_full().child(col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(list.key("rows")));
+    if s.open { root = root.child(col().key("modal").size(100.0, 50.0).modal(false, |_: &mut Behind| {}).child(crate::el().key("ok").size(20.0, 20.0).focusable(true).role("button"))); }
+    root
+}
+
+#[test]
+fn a_row_behind_a_modal_takes_no_action() {
+    let keys = (0..1000).map(|i| format!("k{i}")).collect();
+    let mut rt = Runtime::new(Behind { keyed: Keyed { keys, ..Default::default() }, open: false }, behind, (300.0, 300.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.0); }
+    // A client keeps the id of an unbuilt row, then a modal opens.
+    let row = rt.accessibility_tree().nodes.iter().find(|(_, n)| n.label() == Some("Row k700")).map(|(id, _)| *id).unwrap();
+    rt.update(|s, _| s.open = true);
+    for _ in 0..4 { rt.frame(0.0); }
+    assert!(!rt.a11y_action(&ActionRequest { action: Ak::ScrollIntoView, target_tree: TreeId::ROOT, target_node: row, data: None }));
+    assert!(!rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: row, data: None }));
 }

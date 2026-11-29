@@ -15,6 +15,8 @@ struct Row {
     index: usize,
     /// Its measured height, once it has been laid out.
     height: Option<f32>,
+    /// Its number in the list, kept while its key stays: assistive technology's id for it.
+    serial: u32,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +67,20 @@ pub(crate) struct VirtualList {
     pub pad_bottom: f32,
     gap: f32,
     pub anchor: Option<(String, f32)>,
+    /// What assistive technology calls a row that isn't built (`El::virtual_row_label`).
+    pub label: Option<crate::el::virtual_rows::RowLabel>,
+    /// What `label` gave each row, in `keys` order, read at layout (when the state and the keys
+    /// agree), and the keys revision and `El::virtual_rows_version` they were read for.
+    pub labels: Vec<String>,
+    pub labels_for: Option<(u64, Option<u64>)>,
+    /// Counts changes to `keys`.
+    pub keys_rev: u64,
+    /// The serial the next new row key gets.
+    next_serial: u32,
+    /// Each row's accessibility id and fingerprint, for the stamp they were made for (the list's
+    /// element, `keys_rev` and `labels_for`): a tree update reuses them while nothing they read
+    /// moved.
+    pub a11y_rows: std::cell::RefCell<(Option<(u64, u64, Option<(u64, Option<u64>)>)>, Vec<(u64, u64)>)>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
     /// The visible row range last sent to `El::on_visible_rows`.
@@ -180,6 +196,30 @@ impl VirtualList {
         self.rows.get(key).map(|r| r.index)
     }
 
+    /// Reads every row's `El::virtual_row_label` at layout, where the state and the keys agree,
+    /// when the keys or `version` (`El::virtual_rows_version`) changed since the last read.
+    pub(crate) fn read_labels(&mut self, state: crate::states::StatesRef<'_>, version: Option<u64>) {
+        let Some(label) = self.label.clone() else {
+            self.labels.clear();
+            self.labels_for = None;
+            return;
+        };
+        let stamp = (self.keys_rev, version);
+        if self.labels_for == Some(stamp) && self.labels.len() == self.keys.len() { return; }
+        self.labels = (0..self.keys.len()).map(|i| (label.0)(state, i)).collect();
+        self.labels_for = Some(stamp);
+    }
+
+    /// Row `key`'s serial: stable while the key stays, never shared with another row's.
+    pub fn serial(&self, key: &str) -> Option<u32> {
+        self.rows.get(key).map(|r| r.serial)
+    }
+
+    /// The key of the row with `serial`.
+    pub fn key_of_serial(&self, serial: u32) -> Option<&str> {
+        self.rows.iter().find(|(_, r)| r.serial == serial).map(|(k, _)| k.as_str())
+    }
+
     /// Whether row `i`, mounting in `commit`, skips its insertion transition. A row scrolled into
     /// view was there all along, so it does. One new to the rows enters as an insertion, and so
     /// does one that a change to the rows this frame (a filter, a sort) mounts: the rows it
@@ -221,13 +261,15 @@ impl VirtualList {
             let height = old.and_then(|r| r.height);
             born.push(old.map_or(commit, |r| self.born[r.index]));
             heights.push(height.unwrap_or(self.estimate));
-            assert!(rows.insert(key.clone(), Row { index, height }).is_none(), "virtual row keys must be unique");
+            let serial = old.map_or_else(|| { self.next_serial = self.next_serial.wrapping_add(1); self.next_serial }, |r| r.serial);
+            assert!(rows.insert(key.clone(), Row { index, height, serial }).is_none(), "virtual row keys must be unique");
         }
         // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
         let anchor = offset.and_then(|offset| self.first_visible(offset, |k| rows.contains_key(k)))
             .filter(|(_, top)| offset.is_some_and(|offset| *top < offset + self.viewport));
         if keys != self.keys {
             self.keys_fresh = true;
+            self.keys_rev += 1;
             self.held = if offset.is_some() { anchor.is_some() } else { self.keys.iter().any(|k| rows.contains_key(k)) };
         }
         self.rows = rows;

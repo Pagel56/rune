@@ -281,6 +281,7 @@ impl<S: 'static> Measurement<'_, S> {
             }
             v.indexed = source.is_some();
             let version = el.cold.virtual_rows_version.filter(|_| source.is_some());
+            v.label = el.cold.virtual_row_label.clone();
             let same = match &source {
                 Some(rows) => rows.count == v.keys.len()
                     && (self.state_unchanged || (version.is_some() && version == v.keys_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
@@ -322,6 +323,7 @@ impl<S: 'static> Measurement<'_, S> {
                 v.set_keys(keys, self.commits, (!pinned && !reorder).then_some(offset))
             };
             v.anchor = anchor;
+            v.read_labels(state, el.cold.virtual_rows_version);
             let delta = v.anchor_delta();
             offset = (offset + delta).max(0.0);
             if let Some(st) = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get_mut(id)) {

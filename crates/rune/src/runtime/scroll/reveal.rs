@@ -110,7 +110,13 @@ impl<S: 'static> Runtime<S> {
         }).or_else(|| {
             self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| {
                 let v = self.virtuals.get(&n.path)?;
-                let index = v.index_of(key).or_else(|| {
+                // The list's full element path, then the row's key (and maybe more, inside the
+                // row): this list's row exactly, even where the list has no key of its own.
+                // A key may hold `/` itself: the longest key that leads the rest names the row.
+                let exact = key.strip_prefix(n.path.as_str()).and_then(|rest| rest.strip_prefix('/')).and_then(|rest| {
+                    v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))
+                });
+                let index = exact.or_else(|| v.index_of(key)).or_else(|| {
                     key.rmatch_indices('/').find_map(|(at, _)| {
                         let (scope, row_key) = (&key[..at], &key[at + 1..]);
                         let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));

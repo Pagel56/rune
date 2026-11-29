@@ -469,7 +469,8 @@ impl<S: 'static> Runtime<S> {
         #[cfg(debug_assertions)]
         let mut ran_other = ran;
         let mut pointer_hover = false;
-        for Queued { action, at } in queue {
+        let mut queue = queue.into_iter();
+        while let Some(Queued { action, at }) = queue.next() {
             let _input = crate::input::time::scope(at);
             pointer_hover |= matches!(action, Action::Hover(_));
             // State may have requested focus on a newly mounted field. Resolve the
@@ -494,12 +495,11 @@ impl<S: 'static> Runtime<S> {
                     self.apply_keeps();
                     ran = false;
                 }
-                if !tx.scroll_to.is_empty() {
-                    self.drop_scroll_holds();
-                    for r in std::mem::take(&mut tx.scroll_to) {
-                        self.reveal_row(&r, tx.instant);
-                    }
-                }
+                if !tx.scroll_to.is_empty() { self.drop_scroll_holds(); }
+                // A Tab into a virtual list's unbuilt rows lands before the next key goes anywhere.
+                self.reveal_rows(&std::mem::take(&mut tx.scroll_to), tx.instant, virtual_tab::REVEALS_PER_FRAME);
+                // Still on its way: this key and the rest wait for a later frame, for the row it lands on.
+                if self.virtual_tab_pending() { let rest: Vec<_> = std::iter::once(Queued { action, at }).chain(queue).collect(); self.queue.prepend(rest); break; }
             }
             // A selection an earlier handler asked for is what this key copies.
             if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.select.take() {
@@ -581,11 +581,9 @@ impl<S: 'static> Runtime<S> {
         let mut scroll_to = std::mem::take(&mut tx.scroll_to);
         for (path, v) in &mut self.virtuals {
             if let Some(key) = v.reveal_selected.take() && !pointer_hover {
-                // Use the keyed ancestor path so identical row keys in other lists do not
-                // intercept the reveal, including when this row is still virtual.
-                let scope = path.split('/').filter(|seg| !seg.starts_with('#')).collect::<Vec<_>>().join("/");
-                let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                scroll_to.push(ScrollReveal::into_view(None, key));
+                // By its list's full path, so identical row keys in other lists (even under the
+                // same keyed parent) don't intercept the reveal, built or not.
+                scroll_to.push(ScrollReveal::into_view(None, format!("{path}/{key}")));
             }
         }
         let mut scroll_bottom = std::mem::take(&mut tx.scroll_bottom);
@@ -602,7 +600,7 @@ impl<S: 'static> Runtime<S> {
         if !scroll_to.is_empty() || destination || follow {
             self.drop_scroll_holds();
         }
-        self.reveal_rows(&scroll_to, tx.instant);
+        self.reveal_rows(&scroll_to, tx.instant, virtual_tab::REVEALS_PER_FRAME);
         if destination || follow {
             self.step_scroll(0.0);
         }

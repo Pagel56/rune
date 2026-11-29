@@ -36,6 +36,9 @@ pub(crate) struct ElCold {
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
+    /// [`El::virtual_row_label`](crate::El::virtual_row_label): what assistive technology
+    /// calls a row that isn't built.
+    pub(crate) virtual_row_label: Option<crate::el::virtual_rows::RowLabel>,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
     pub(crate) input: Option<Box<InputSpec>>,
     pub(crate) time_scale: f32,
@@ -78,6 +81,7 @@ impl Empty for ElCold {
         virtual_estimate: None,
         virtual_rows: None,
         virtual_rows_version: None,
+        virtual_row_label: None,
         glide: None,
         input: None,
         time_scale: 1.0,

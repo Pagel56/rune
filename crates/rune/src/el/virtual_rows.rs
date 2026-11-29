@@ -99,6 +99,20 @@ impl El {
         self
     }
 
+    /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), what assistive
+    /// technology calls row `i` while it isn't built: a short summary (a message's sender and
+    /// first words, a file's name). Every row of a virtual list is in the accessibility tree:
+    /// rows outside the mounted window are nodes with their place in the list, and focusing
+    /// one builds the row and moves focus into it. Without a label they go unnamed.
+    ///
+    /// Labels are read at layout, for every row, when the rows' keys change or their
+    /// [`El::virtual_rows_version`] does: bump the version when a label would change while the
+    /// keys stay (a row's text edited).
+    pub fn virtual_row_label<S: 'static>(mut self, label: impl Fn(&S, usize) -> String + 'static) -> Self {
+        self.cold_mut().virtual_row_label = Some(RowLabel(Rc::new(move |s, i| label(state::<S>(s), i))));
+        self
+    }
+
     /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), called with the index
     /// range `start..end` of rows currently visible in its scroll viewport: once after its
     /// first layout, then whenever that range or the rows change. Return `true` when `f`
@@ -119,6 +133,15 @@ impl El {
 
 pub(crate) type KeyFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
 pub(crate) type BuildFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> El;
+pub(crate) type LabelFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> String;
+
+/// [`El::virtual_row_label`]'s closure, kept by the list between commits.
+#[derive(Clone)]
+pub(crate) struct RowLabel(pub(crate) Rc<LabelFn>);
+
+impl std::fmt::Debug for RowLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("RowLabel") }
+}
 
 /// The rows of an index-built list, built at layout time from the window's state.
 pub(crate) struct RowSource {

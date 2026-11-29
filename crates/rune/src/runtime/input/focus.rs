@@ -427,7 +427,7 @@ impl<S: 'static> Runtime<S> {
             let order = self.tab_candidates();
             if order.is_empty() {
                 // Nothing built takes focus, but a virtual list's unbuilt rows may.
-                let Some(seek) = self.virtual_tab_target(None, None, ev.mods.shift) else { return self.active_modal().is_some() };
+                let Some(seek) = self.virtual_tab_target(None, None, false, ev.mods.shift, &[]) else { return self.active_modal().is_some() };
                 self.start_virtual_tab(seek, tx);
                 return true;
             }
@@ -443,7 +443,11 @@ impl<S: 'static> Runtime<S> {
                 (None, None) => 0,
             };
             // Rows of a virtual list that aren't built lie on the way: Tab goes into them.
-            if let Some(seek) = self.virtual_tab_target(current.map(|c| order[c]), Some(order[next]), ev.mods.shift) {
+            // Whether the move goes round the end of the Tab order (not of the node order: a
+            // positive `tab_index` puts an element first).
+            let wraps = current.is_some_and(|c| if ev.mods.shift { next >= c } else { next <= c });
+            // Tab goes on from the focus, or where the pointer pressed last (`Cx::web_focus`).
+            if let Some(seek) = self.virtual_tab_target(current.map(|c| order[c]).or(from), Some(order[next]), wraps, ev.mods.shift, &[]) {
                 self.start_virtual_tab(seek, tx);
                 return true;
             }

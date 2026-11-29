@@ -26,6 +26,16 @@ pub(crate) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK
 /// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
 /// `1..LINK_BASE`, a link from `LINK_BASE`.
 pub(crate) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
+/// The id space of virtual rows that aren't built, apart from elements' (whose ids are
+/// runtime node ids shifted by [`SUB`]).
+pub(crate) const ROW_BIT: u64 = 1 << 63;
+/// The row whose serial is `serial` (`VirtualList::serial`) in the virtual list at element
+/// `list`, while it isn't built: stable while its key is, and never another row's.
+pub(crate) fn row_id(list: NodeId, serial: u32) -> AkId { AkId(ROW_BIT | (list.0 & 0x7FFF_FFFF) << 32 | u64::from(serial)) }
+/// The list element and the row serial a [`row_id`] names.
+pub(crate) fn split_row_id(id: AkId) -> Option<(NodeId, u32)> {
+    (id.0 & ROW_BIT != 0).then(|| (NodeId((id.0 >> 32) & 0x7FFF_FFFF), (id.0 & 0xFFFF_FFFF) as u32))
+}
 pub(crate) fn sub_link(sub: u64) -> Option<usize> { (sub >= LINK_BASE).then(|| (sub - LINK_BASE) as usize) }
 
 /// What a tree update read last time: when none of it moved, nothing it builds can have.
@@ -93,11 +103,24 @@ pub(super) struct Walk {
 struct Slot {
     id: AkId,
     element: Option<usize>,
+    /// A virtual row that isn't built: its list's element and its place.
+    row: Option<RowSlot>,
     walk: Walk,
     role: Role,
     print: u64,
     /// A set size an item's `El::position_in_set` gave this container.
     set_size: Option<usize>,
+}
+
+/// A virtual row outside its list's mounted window, as a node of its own. It has no box: its
+/// place on the page is only estimated until it is built, and an estimate that moved with every
+/// measurement would send every such row again on every scroll.
+#[derive(Clone, Copy)]
+struct RowSlot {
+    /// The list's element.
+    list: usize,
+    index: usize,
+    count: usize,
 }
 
 /// What a walk found: every node, each node's element children in order, and the focus.
@@ -299,7 +322,7 @@ impl<S: 'static> Runtime<S> {
     fn a11y_walk(&self) -> Found {
         let n_nodes = self.nodes.len();
         let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
-        slots.push(Slot { id: ROOT, element: None, walk: Walk::default(), role: Role::Window, print: 0, set_size: None });
+        slots.push(Slot { id: ROOT, element: None, row: None, walk: Walk::default(), role: Role::Window, print: 0, set_size: None });
         let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
         let mut walk = vec![Walk::default(); n_nodes];
         let mut scrollers = Vec::new();
@@ -319,7 +342,14 @@ impl<S: 'static> Runtime<S> {
                 }
             }
         }
+        // Virtual lists' rows past their windows, waiting for the lists' subtrees to end:
+        // (the node index past the subtree, the parent slot, the list's element).
+        let mut after: Vec<(usize, usize, usize, Walk)> = Vec::new();
         for i in 0..n_nodes {
+            while after.last().is_some_and(|&(end, ..)| end == i) {
+                let (_, slot, list, at) = after.pop().unwrap();
+                self.a11y_unbuilt_rows(list, slot, at, true, &mut slots, &mut kids);
+            }
             let n = &self.nodes[i];
             let up = n.parent.map(|p| walk[p]).unwrap_or_default();
             let mut w = Walk { slot: up.slot, gone: up.gone, shift: up.shift, scrolled: up.scrolled };
@@ -343,10 +373,20 @@ impl<S: 'static> Runtime<S> {
                     focus = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.links.len()))
                         .map_or(id, |k| link_id(n.id, k));
                 }
-                slots.push(Slot { id, element: Some(i), walk: w, role, print, set_size: None });
+                slots.push(Slot { id, element: Some(i), row: None, walk: w, role, print, set_size: None });
                 w.slot = slots.len() - 1;
             }
             walk[i] = w;
+            // A virtual list's rows before its window come before its built rows; those past it,
+            // after them.
+            if !w.gone && self.virtuals.get(&n.path).is_some_and(|v| !v.keys.is_empty()) && self.live_virtual_list(&n.path) == Some(i) {
+                self.a11y_unbuilt_rows(i, w.slot, w, false, &mut slots, &mut kids);
+                let end = (i + 1..n_nodes).find(|&j| self.nodes[j].parent < Some(i)).unwrap_or(n_nodes);
+                after.push((end, w.slot, i, w));
+            }
+        }
+        while let Some((_, slot, list, at)) = after.pop() {
+            self.a11y_unbuilt_rows(list, slot, at, true, &mut slots, &mut kids);
         }
         // The root: its title, size, scale and the tooltip showing.
         let tip = self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
@@ -371,6 +411,10 @@ impl<S: 'static> Runtime<S> {
         }
         let mut out = Vec::with_capacity(changed.iter().filter(|c| **c).count());
         for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
+            if let Some(row) = &s.row {
+                out.push((s.id, self.a11y_row_node(row), s.print));
+                continue;
+            }
             let Some(i) = s.element else {
                 let mut root = AkNode::new(Role::Window);
                 root.set_transform(Affine::scale(f64::from(self.env.scale)));
@@ -408,6 +452,53 @@ impl<S: 'static> Runtime<S> {
             out.extend(text.map(|(id, n)| (id, n, s.print)));
         }
         out
+    }
+
+    /// The rows of the virtual list at element `list` that aren't built, before its mounted
+    /// window or (`past`) after it, as nodes under `slot`.
+    /// Every row's id and fingerprint, made once per change to the list's keys or labels: a
+    /// tree update that moved nothing they read walks the cached ones.
+    fn a11y_row_prints<'a>(&self, list: usize, v: &'a crate::el::virtual_list::VirtualList) -> std::cell::Ref<'a, (Option<(u64, u64, Option<(u64, Option<u64>)>)>, Vec<(u64, u64)>)> {
+        let id = self.nodes[list].id;
+        let stamp = Some((id.0, v.keys_rev, v.labels_for));
+        if v.a11y_rows.borrow().0 != stamp {
+            let count = v.keys.len();
+            let rows = v.keys.iter().enumerate().map(|(index, key)| {
+                let label = v.labels.get(index).map_or(0, |l| hash_str(l));
+                (row_id(id, v.serial(key).unwrap_or(0)).0, [index as u64, count as u64, label].into_iter().fold(hash_str(key), mix))
+            }).collect();
+            *v.a11y_rows.borrow_mut() = (stamp, rows);
+        }
+        v.a11y_rows.borrow()
+    }
+
+    /// The rows of the virtual list at element `list` that aren't built, before its mounted
+    /// window or (`past`) after it, as nodes under `slot`.
+    fn a11y_unbuilt_rows(&self, list: usize, slot: usize, at: Walk, past: bool, slots: &mut Vec<Slot>, kids: &mut Vec<(usize, AkId)>) {
+        let Some(v) = self.virtuals.get(&self.nodes[list].path) else { return };
+        let count = v.keys.len();
+        let rows = if past { v.range.end.min(count)..count } else { 0..v.range.start.min(count) };
+        let walk = Walk { slot, gone: false, shift: [0.0; 2], scrolled: at.scrolled };
+        let prints = self.a11y_row_prints(list, v);
+        for index in rows {
+            let Some(&(id, print)) = prints.1.get(index) else { continue };
+            kids.push((slot, AkId(id)));
+            slots.push(Slot { id: AkId(id), element: None, row: Some(RowSlot { list, index, count }), walk, role: Role::ListItem, print, set_size: None });
+        }
+    }
+
+    /// The node of a virtual row that isn't built: its place in the list. Focusing it (or
+    /// asking to see it) builds the row (`a11y_action`).
+    fn a11y_row_node(&self, row: &RowSlot) -> AkNode {
+        let mut node = AkNode::new(Role::ListItem);
+        let label = self.virtuals.get(&self.nodes[row.list].path).and_then(|v| v.labels.get(row.index)).filter(|l| !l.is_empty());
+        if let Some(label) = label { node.set_label(label.as_str()); }
+        node.set_position_in_set(row.index);
+        node.set_size_of_set(row.count);
+        node.add_action(accesskit::Action::Focus);
+        node.add_action(accesskit::Action::Click);
+        node.add_action(accesskit::Action::ScrollIntoView);
+        node
     }
 
     /// Row `i`'s index in the virtual list it is a row of.

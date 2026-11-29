@@ -18,6 +18,9 @@ pub(super) enum A11yAct {
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
     ScrollIntoView,
+    /// A virtual row that isn't built, by its key in the list at the action's path: build and
+    /// show it, and with `focus` move focus into it.
+    Row { key: String, focus: bool },
     /// Pages (or, with `false`, lines) down and right.
     Scroll { x: i32, y: i32, pages: bool },
     ScrollTo(f32, f32),
@@ -32,6 +35,22 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn a11y_action(&mut self, request: &ActionRequest) -> bool {
         if request.target_node == ROOT {
             return false;
+        }
+        // A virtual row that isn't built: find its list and place by its id.
+        if let Some((list, serial)) = super::a11y_tree::split_row_id(request.target_node) {
+            let Some(at) = self.nodes.iter().position(|n| n.id == list) else { return false };
+            // As for an element: not when input can't reach the list (inert, behind a modal).
+            if !self.allowed(at) || self.subtree_exiting(at) { return false; }
+            let path = self.nodes[at].path.clone();
+            if self.live_virtual_list(&path) != Some(at) { return false; }
+            let Some(key) = self.virtuals.get(&path).and_then(|v| v.key_of_serial(serial)).map(str::to_owned) else { return false };
+            let focus = match request.action {
+                Ak::Focus | Ak::Click => true,
+                Ak::ScrollIntoView => false,
+                _ => return false,
+            };
+            self.queue.push(Action::A11y(path, A11yAct::Row { key, focus }));
+            return true;
         }
         let (id, sub) = split_id(request.target_node);
         let Some(i) = self.nodes.iter().position(|n| n.id == id) else { return false };
@@ -152,6 +171,18 @@ impl<S: 'static> Runtime<S> {
             }),
             A11yAct::ScrollIntoView => {
                 tx.scroll_into_view(path);
+                true
+            }
+            A11yAct::Row { key, focus } => {
+                if self.virtuals.get(&path).and_then(|v| v.index_of(&key)).is_none() { return false; }
+                log_event!(self, "a11y row {key} of {path}");
+                if focus {
+                    let Some(seek) = self.virtual_row_focus(&path, &key) else { return false };
+                    self.start_virtual_tab(seek, tx);
+                } else {
+                    // By its full path: rows of two lists under one keyed parent can share a key.
+                    tx.scroll_into_view(format!("{path}/{key}"));
+                }
                 true
             }
             A11yAct::Scroll { x, y, pages } => {
