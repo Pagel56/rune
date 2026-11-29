@@ -1599,6 +1599,12 @@ Headless fixtures inject `FileDialogs::scripted([ScriptedFileDialog { kind:
 FileDialogKind::Open, path: Some("/fixture/recording.wav".into()) }])`. Requests resolve
 without a window; wrong request order or exhausted fixtures return an error.
 
+To let the user choose several files at once, use `FileDialogs::open_many` or, from a
+handler, `tx.open_files(options, |s, result, tx| ...)`: the answer is every chosen file in
+the dialog's order, empty when cancelled (the portal's `multiple` choice on Linux, rfd's
+`pick_files` on macOS and Windows). A script answers it with `{"type": "file-dialog",
+"paths": [...]}`.
+
 Or ask from a handler, with no executor or waker to wire up:
 
 ```rust

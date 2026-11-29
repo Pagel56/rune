@@ -33,6 +33,9 @@ pub struct FileDialogOptions {
     pub directory: Option<PathBuf>,
     pub file_name: Option<String>,
     pub filters: Vec<(String, Vec<String>)>,
+    /// An Open dialog lets the user choose several files ([`Tx::open_files`] sets it). Save and
+    /// Folder dialogs ignore it.
+    pub multiple: bool,
 }
 impl FileDialogOptions {
     pub fn filter(mut self, name: impl Into<String>, extensions: &[&str]) -> Self {
@@ -55,6 +58,12 @@ pub struct ScriptedFileDialog {
     pub kind: FileDialogKind,
     pub path: Option<PathBuf>,
 }
+
+/// What a dialog chose, inside Rune: every path, in the dialog's order, empty when cancelled.
+pub(crate) type DialogAnswer = Result<Vec<PathBuf>, FileDialogError>;
+
+/// The first path, for the one-file dialogs.
+fn first(paths: Vec<PathBuf>) -> Option<PathBuf> { paths.into_iter().next() }
 
 #[derive(Clone)]
 pub struct FileDialogs(Backend);
@@ -83,15 +92,20 @@ impl FileDialogs {
         Self(Backend::Scripted(Arc::new(Mutex::new(responses.into_iter().collect()))))
     }
     pub async fn open(&self, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
-        self.show(FileDialogKind::Open, options).await
+        self.show(FileDialogKind::Open, FileDialogOptions { multiple: false, ..options }).await.map(first)
+    }
+    /// An Open dialog for several files: the chosen files in the order the dialog gives them,
+    /// empty when the user cancels.
+    pub async fn open_many(&self, options: FileDialogOptions) -> Result<Vec<PathBuf>, FileDialogError> {
+        self.show(FileDialogKind::Open, FileDialogOptions { multiple: true, ..options }).await
     }
     pub async fn save(&self, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
-        self.show(FileDialogKind::Save, options).await
+        self.show(FileDialogKind::Save, options).await.map(first)
     }
     pub async fn open_folder(&self, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
-        self.show(FileDialogKind::Folder, options).await
+        self.show(FileDialogKind::Folder, options).await.map(first)
     }
-    async fn show(&self, kind: FileDialogKind, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
+    async fn show(&self, kind: FileDialogKind, options: FileDialogOptions) -> DialogAnswer {
         match &self.0 {
             Backend::Scripted(responses) => {
                 let mut responses = responses.lock().unwrap();
@@ -100,7 +114,7 @@ impl FileDialogs {
                     return Err(FileDialogError(format!("expected {:?} dialog, received {kind:?}", response.kind)));
                 }
                 let _ = options;
-                Ok(responses.pop_front().unwrap().path)
+                Ok(responses.pop_front().unwrap().path.into_iter().collect())
             }
             #[cfg(feature = "native-file-dialog")]
             Backend::Native => native(kind, options).await,
@@ -109,8 +123,9 @@ impl FileDialogs {
 }
 
 #[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
-async fn native(kind: FileDialogKind, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
-    rfd_show(rfd_dialog(options), kind).await
+async fn native(kind: FileDialogKind, options: FileDialogOptions) -> DialogAnswer {
+    let multiple = options.multiple;
+    rfd_show(rfd_dialog(options), kind, multiple).await
 }
 #[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
 fn rfd_dialog(options: FileDialogOptions) -> rfd::AsyncFileDialog {
@@ -122,16 +137,17 @@ fn rfd_dialog(options: FileDialogOptions) -> rfd::AsyncFileDialog {
 }
 /// Calling this starts the dialog (on macOS, a sheet over the parent); awaiting reads it.
 #[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
-fn rfd_show(dialog: rfd::AsyncFileDialog, kind: FileDialogKind) -> impl Future<Output = Result<Option<PathBuf>, FileDialogError>> {
-    let file: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match kind {
-        FileDialogKind::Open => Box::pin(dialog.pick_file()),
-        FileDialogKind::Save => Box::pin(dialog.save_file()),
-        FileDialogKind::Folder => Box::pin(dialog.pick_folder()),
+fn rfd_show(dialog: rfd::AsyncFileDialog, kind: FileDialogKind, multiple: bool) -> impl Future<Output = DialogAnswer> {
+    let files: Pin<Box<dyn Future<Output = Vec<rfd::FileHandle>> + Send>> = match kind {
+        FileDialogKind::Open if multiple => Box::pin(async move { dialog.pick_files().await.unwrap_or_default() }),
+        FileDialogKind::Open => Box::pin(async move { dialog.pick_file().await.into_iter().collect() }),
+        FileDialogKind::Save => Box::pin(async move { dialog.save_file().await.into_iter().collect() }),
+        FileDialogKind::Folder => Box::pin(async move { dialog.pick_folder().await.into_iter().collect() }),
     };
-    async move { Ok(file.await.map(|file| file.path().to_path_buf())) }
+    async move { Ok(files.await.iter().map(|file| file.path().to_path_buf()).collect()) }
 }
 #[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native(_: FileDialogKind, _: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
+async fn native(_: FileDialogKind, _: FileDialogOptions) -> DialogAnswer {
     Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
 }
 
@@ -139,7 +155,11 @@ async fn native(_: FileDialogKind, _: FileDialogOptions) -> Result<Option<PathBu
 /// when the user cancels, or why no dialog could show.
 pub type FileDialogResult = Result<Option<PathBuf>, FileDialogError>;
 
-pub(crate) type AnswerFn = Box<dyn FnOnce(crate::states::States<'_>, FileDialogResult, &mut Tx)>;
+/// What a [`Tx::open_files`] callback gets: the chosen files in the dialog's order, empty when the
+/// user cancels, or why no dialog could show.
+pub type FileDialogPaths = Result<Vec<PathBuf>, FileDialogError>;
+
+pub(crate) type AnswerFn = Box<dyn FnOnce(crate::states::States<'_>, DialogAnswer, &mut Tx)>;
 
 pub(crate) struct Request {
     pub kind: FileDialogKind,
@@ -220,6 +240,7 @@ impl Pending {
         let o = &self.options;
         let filters: Vec<_> = o.filters.iter().map(|(name, ext)| serde_json::json!({ "name": name, "extensions": ext })).collect();
         let mut v = serde_json::json!({ "kind": self.kind.name(), "title": o.title, "filters": filters });
+        if o.multiple && self.kind == FileDialogKind::Open { v["multiple"] = true.into(); }
         if let Some(dir) = &o.directory { v["directory"] = dir.display().to_string().into(); }
         if let Some(name) = &o.file_name { v["fileName"] = name.clone().into(); }
         v
@@ -247,7 +268,18 @@ impl Tx {
     /// })
     /// ```
     pub fn open_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
-        self.file_dialog(FileDialogKind::Open, options, on_answer);
+        self.file_dialog(FileDialogKind::Open, FileDialogOptions { multiple: false, ..options }, on_answer);
+    }
+
+    /// [`Tx::open_file`] for several files at once: the user may choose more than one, and
+    /// `on_answer` gets them all, in the order the dialog gives them (empty when cancelled).
+    /// On Linux this is the portal's `multiple` choice; on macOS and Windows, rfd's `pick_files`.
+    /// A script answers it with `{"type": "file-dialog", "paths": [...]}`.
+    pub fn open_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogPaths, &mut Tx) + 'static) {
+        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_answer(s, result, tx); }
+        });
+        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request { kind: FileDialogKind::Open, options: FileDialogOptions { multiple: true, ..options }, on_answer })))));
     }
 
     /// [`Tx::open_file`] for a Save dialog: the path to write, which may not exist yet.
@@ -263,9 +295,9 @@ impl Tx {
     }
 
     fn file_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        let on_answer: AnswerFn = Box::new(move |s, result: DialogAnswer, tx| {
             // None once the playground has dropped the stage that asked.
-            if let Some(s) = s.cast::<S>() { on_answer(s, result, tx); }
+            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(first), tx); }
         });
         self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request { kind, options, on_answer })))));
     }
@@ -275,7 +307,7 @@ impl Tx {
 /// after `wake` brings the host back to poll it. The dialog's future owns copies of the
 /// options and the window's handle, never the app's state or the runtime.
 pub(crate) struct Presenter {
-    showing: Option<(u64, Pin<Box<dyn Future<Output = FileDialogResult>>>)>,
+    showing: Option<(u64, Pin<Box<dyn Future<Output = DialogAnswer>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
     sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
     wake: std::task::Waker,
@@ -350,9 +382,9 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn show_over(kind: FileDialogKind, options: FileDialogOptions, window: &winit::window::Window) -> Pin<Box<dyn Future<Output = FileDialogResult>>> {
+fn show_over(kind: FileDialogKind, options: FileDialogOptions, window: &winit::window::Window) -> Pin<Box<dyn Future<Output = DialogAnswer>>> {
     #[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
-    return Box::pin(rfd_show(rfd_dialog(options).set_parent(window), kind));
+    return { let multiple = options.multiple; Box::pin(rfd_show(rfd_dialog(options).set_parent(window), kind, multiple)) };
     // The portal's parent is the focused window (`window_focus`).
     #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
     return { let _ = window; Box::pin(native(kind, options)) };
@@ -522,5 +554,60 @@ mod tests {
             ],
             "queued answers, the open dialog, and a dialog asked for in its callback all settle before the host drops"
         );
+    }
+
+    #[derive(Default)]
+    struct Attach { picked: Vec<Result<Vec<PathBuf>, String>> }
+
+    fn attach(_: &Attach, _: &mut Cx<Attach>) -> El {
+        el().key("attach").size(80.0, 20.0).on_press_tx(|_: &mut Attach, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Attach".into(), ..Default::default() }.filter("Pictures", &["png", "jpg"]);
+            tx.open_files(options, |s: &mut Attach, result, _| s.picked.push(result.map_err(|e| e.0)));
+        })
+    }
+
+    #[test]
+    fn open_files_asks_for_several_and_answers_them_all_in_order() {
+        let mut rt = Runtime::new(Attach::default(), attach, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        let (kind, options) = rt.file_dialog().expect("the press asked for a dialog");
+        assert_eq!((kind, options.multiple), (FileDialogKind::Open, true));
+        assert_eq!(rt.file_dialog_json().unwrap()["multiple"], serde_json::json!(true), "a script can see it takes several");
+
+        rt.resolve_file_dialog_paths(vec!["/shots/b.png".into(), "/shots/a.png".into()]).unwrap();
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.picked, [Ok(vec![PathBuf::from("/shots/b.png"), PathBuf::from("/shots/a.png")])], "every file, in the dialog's order");
+
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(3.0 / 60.0);
+        rt.resolve_file_dialog_paths(Vec::new()).unwrap();
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.picked[1], Ok(Vec::new()), "cancelling answers no files");
+    }
+
+    #[test]
+    fn a_one_file_dialog_gets_the_first_of_several_answers_and_never_asks_for_several() {
+        let mut rt = Runtime::new(Import::default(), import, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        press(&mut rt);
+        assert!(!rt.file_dialog().unwrap().1.multiple, "open_file asks for one file");
+        assert!(rt.file_dialog_json().unwrap().get("multiple").is_none());
+        rt.resolve_file_dialog_paths(vec!["/a.json".into(), "/b.json".into()]).unwrap();
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.answers, [Ok(Some("/a.json".into()))]);
+    }
+
+    #[test]
+    fn scripted_open_many_answers_a_list() {
+        let dialogs = FileDialogs::scripted([
+            ScriptedFileDialog { kind: FileDialogKind::Open, path: Some("/fixture/a.png".into()) },
+            ScriptedFileDialog { kind: FileDialogKind::Open, path: None },
+        ]);
+        assert_eq!(pollster::block_on(dialogs.open_many(FileDialogOptions::default())).unwrap(), vec![PathBuf::from("/fixture/a.png")]);
+        assert!(pollster::block_on(dialogs.open_many(FileDialogOptions::default())).unwrap().is_empty());
     }
 }

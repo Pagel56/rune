@@ -1,7 +1,7 @@
 //! xdg-desktop-portal FileChooser over zbus. Each dialog runs on its own thread with a
 //! current-thread tokio runtime, so any executor can poll it and the event loop never blocks.
 //! Dropping the future closes the portal request.
-use super::{FileDialogError, FileDialogKind, FileDialogOptions};
+use super::{DialogAnswer, FileDialogError, FileDialogKind, FileDialogOptions};
 use super::portal_format::{filters, outcome, parent_window, path_bytes};
 use futures_util::StreamExt;
 use std::{collections::HashMap, path::PathBuf, sync::atomic::{AtomicU32, AtomicU64, Ordering}, time::Duration};
@@ -52,6 +52,7 @@ fn request_options<'a>(kind: FileDialogKind, options: &'a FileDialogOptions, tok
         map.insert("current_folder", Variant::from(bytes));
     }
     if kind == FileDialogKind::Folder { map.insert("directory", Variant::from(true)); }
+    if kind == FileDialogKind::Open && options.multiple { map.insert("multiple", Variant::from(true)); }
     if kind == FileDialogKind::Save && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty()) {
         map.insert("current_name", Variant::from(name));
     }
@@ -62,7 +63,7 @@ fn uris(results: &HashMap<String, OwnedVariant>) -> Vec<String> {
     results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
 }
 
-pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> Result<Option<PathBuf>, FileDialogError> {
+pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> DialogAnswer {
     let (reply, result) = oneshot::channel();
     let parent = parent_window(PARENT.load(Ordering::Relaxed));
     std::thread::Builder::new().name("rune-file-dialog".into()).spawn(move || {
@@ -75,7 +76,7 @@ pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> Re
     result.await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
 }
 
-async fn run(kind: FileDialogKind, options: FileDialogOptions, parent: String, mut reply: oneshot::Sender<Result<Option<PathBuf>, FileDialogError>>) {
+async fn run(kind: FileDialogKind, options: FileDialogOptions, parent: String, mut reply: oneshot::Sender<DialogAnswer>) {
     let token = format!("rune_file_dialog_{}", TOKEN.fetch_add(1, Ordering::Relaxed));
     let started = tokio::time::timeout(RPC_TIMEOUT, async {
         // No session bus means this desktop cannot supply the portal.
@@ -133,7 +134,7 @@ mod tests {
         let list = vec!["file:///tmp/a%20b".to_string(), "file:///tmp/c".to_string()];
         let results = HashMap::from([("uris".to_string(), OwnedVariant::try_from(Variant::from(list.clone())).unwrap())]);
         assert_eq!(uris(&results), list);
-        assert_eq!(outcome(0, &uris(&results)).unwrap(), Some(PathBuf::from("/tmp/a b")));
+        assert_eq!(outcome(0, &uris(&results)).unwrap(), vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]);
         assert!(uris(&HashMap::new()).is_empty());
         let mistyped = HashMap::from([("uris".to_string(), OwnedVariant::try_from(Variant::from(7u32)).unwrap())]);
         assert!(uris(&mistyped).is_empty());
@@ -141,13 +142,18 @@ mod tests {
     #[test]
     fn options_carry_token_filters_folder_and_save_name() {
         let options = FileDialogOptions { title: "Import".into(), directory: Some("/home/a/Downloads".into()),
-            file_name: Some("export.csv".into()), filters: vec![] }.filter("Exports", &["csv"]);
+            file_name: Some("export.csv".into()), filters: vec![], multiple: false }.filter("Exports", &["csv"]);
         let open = request_options(FileDialogKind::Open, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Variant::from("t1")));
         assert_eq!(open.get("filters"), Some(&Variant::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
         assert_eq!(open.get("current_folder"), Some(&Variant::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open.contains_key("current_name"));
         assert!(!open.contains_key("directory"));
+        assert!(!open.contains_key("multiple"), "one file unless asked");
+        let many = request_options(FileDialogKind::Open, &FileDialogOptions { multiple: true, ..options.clone() }, "t5");
+        assert_eq!(many.get("multiple"), Some(&Variant::from(true)));
+        assert!(!request_options(FileDialogKind::Save, &FileDialogOptions { multiple: true, ..options.clone() }, "t6").contains_key("multiple"),
+            "a Save dialog names one file");
         let folder = request_options(FileDialogKind::Folder, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Variant::from(true)));
         assert!(!folder.contains_key("filters"));

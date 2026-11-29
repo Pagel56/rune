@@ -29,14 +29,15 @@ fn a_physical_chord_releases_its_modifiers_after_the_key() {
 
 #[test]
 fn script_events_answer_a_file_dialog() {
-    let kinds: Vec<_> = parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/exports/a.json"}, {"t": 0.2, "type": "file-dialog-cancel"}]))
+    let kinds: Vec<_> = parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/exports/a.json"}, {"t": 0.2, "type": "file-dialog-cancel"},
+            {"t": 0.3, "type": "file-dialog", "paths": ["/shots/b.png", "/shots/a.png"]}]))
         .into_iter().map(|e| {
             let ScriptEvent::FileDialog(public) = e.public().event else { panic!("public event lost the dialog answer") };
             let Kind::FileDialog(path) = e.kind else { panic!("parsed as another event") };
             assert_eq!(public, path);
             path
         }).collect();
-    assert_eq!(kinds, [Some("/exports/a.json".into()), None]);
+    assert_eq!(kinds, [vec!["/exports/a.json".into()], vec![], vec!["/shots/b.png".into(), "/shots/a.png".into()]]);
 }
 
 #[test]
