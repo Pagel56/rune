@@ -65,42 +65,57 @@ impl<S: 'static> Runtime<S> {
         self.reveal_row_x(scope, key);
     }
 
+    /// The row of a virtual list in `scope` that `key` names exactly: the list's full element
+    /// path, then the row's key (and maybe more, inside the row), even where the list has no
+    /// key of its own. A key may hold `/` itself: the longest key that leads the rest names the
+    /// row. With the list's path and the row's index.
+    fn exact_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&str, &crate::el::virtual_list::VirtualList, usize)> {
+        self.nodes.iter().filter(|n| in_scope(&n.path, scope)).find_map(|n| {
+            let v = self.virtual_at(&n.path)?;
+            let rest = key.strip_prefix(n.path.as_str())?.strip_prefix('/')?;
+            let index = v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))?;
+            Some((n.path.as_str(), v, index))
+        })
+    }
+
+    /// The row of a virtual list in `scope` that `key` names by the older forms: the row's key,
+    /// keyed scope segments then the row's key, or `"row/mark"` inside unmounted row `row`.
+    fn older_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, usize)> {
+        self.nodes.iter().filter(|n| in_scope(&n.path, scope)).find_map(|n| {
+            let v = self.virtual_at(&n.path)?;
+            let index = v.index_of(key).or_else(|| key.rmatch_indices('/').find_map(|(at, _)| {
+                let (scope, row_key) = (&key[..at], &key[at + 1..]);
+                let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
+                scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
+            })).or_else(|| key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at])))?;
+            Some((v, index))
+        })
+    }
+
+    /// What a reveal of `key` in `scope` lands on, in every pass (down, across, and the
+    /// follow-up while a row grows): an element at exactly that path; else, unless `key` names
+    /// a virtual list's row that isn't built (which nothing else stands in for), the first
+    /// element `key` names, then a highlight (with its rect).
+    pub(super) fn reveal_target(&self, scope: Option<&str>, key: &str) -> Option<(usize, Option<[f32; 4]>)> {
+        let usable = |i: usize| !self.subtree_exiting(i) && self.nodes[i].parent.is_none_or(|p| in_scope(&self.nodes[p].path, scope));
+        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].path == key && usable(i)) { return Some((i, None)); }
+        let unbuilt = self.exact_virtual_row(scope, key).is_some_and(|(list, v, i)| {
+            let row = format!("{list}/{}", v.keys[i]);
+            !self.nodes.iter().any(|n| n.path == row)
+        });
+        if unbuilt { return None; }
+        if let Some(i) = (0..self.nodes.len()).find(|&i| self.nodes[i].named(key) && usable(i)) { return Some((i, None)); }
+        let (i, rect) = self.highlight_target_in(&self.nodes, scope, key)?;
+        (!self.subtree_exiting(i)).then_some((i, Some(rect)))
+    }
+
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
     fn reveal_row_once(&mut self, scope: Option<&str>, key: &str, center: bool, first: bool, instant: bool) -> (bool, Option<Was>) {
-        // The list's full element path, then the row's key (and maybe more, inside the row):
-        // that list's row exactly, even where the list has no key of its own, before anything
-        // is matched by the older forms below. A key may hold `/` itself: the longest key that
-        // leads the rest names the row.
-        let exact = |n: &Node, v: &crate::el::virtual_list::VirtualList| key.strip_prefix(n.path.as_str()).and_then(|rest| rest.strip_prefix('/')).and_then(|rest| {
-            v.index_of(rest).or_else(|| rest.rmatch_indices('/').find_map(|(at, _)| v.index_of(&rest[..at])))
-        });
-        let older = |n: &Node, v: &crate::el::virtual_list::VirtualList| v.index_of(key).or_else(|| {
-            key.rmatch_indices('/').find_map(|(at, _)| {
-                let (scope, row_key) = (&key[..at], &key[at + 1..]);
-                let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-                scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
-            })
-        }).or_else(|| {
-            // `"row/mark"` names an element or highlight inside unmounted row `row`.
-            key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at]))
-        });
-        let lists = || self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| self.virtual_at(&n.path).map(|v| (n, v)));
-        let exact_row = lists().find_map(|(n, v)| exact(n, v).map(|i| (n.path.as_str(), v, i)));
-        // Its row isn't built: nothing else may stand in for it.
-        let unbuilt = exact_row.is_some_and(|(list, v, i)| { let row = format!("{list}/{}", v.keys[i]); !self.nodes.iter().any(|n| n.path == row) });
-        let exact_row = exact_row.map(|(_, v, i)| (v, i));
-        let usable = |i: usize, row: &Node| !self.subtree_exiting(i) && row.parent.is_none_or(|p| in_scope(&self.nodes[p].path, scope));
-        // An element at exactly that path first; else a list's unbuilt row named exactly, before
-        // an element or highlight that only a key or a selector names.
-        let at_path = self.nodes.iter().enumerate().find(|(i, row)| row.path == key && usable(*i, row)).map(|(i, row)| (i, row.target[1], row.local.h, true));
-        let target_node = at_path.or_else(|| if unbuilt { None } else {
-            self.nodes.iter().enumerate().find_map(|(i, row)| (row.named(key) && usable(i, row)).then_some((i, row.target[1], row.local.h, true)))
-                .or_else(|| {
-                    let (i, [_, y0, _, y1]) = self.highlight_target_in(&self.nodes, scope, key)?;
-                    (!self.subtree_exiting(i)).then_some((i, y0, (y1 - y0).max(0.0), false))
-                })
+        let target_node = self.reveal_target(scope, key).map(|(i, highlight)| match highlight {
+            Some([_, y0, _, y1]) => (i, y0, (y1 - y0).max(0.0), false),
+            None => (i, self.nodes[i].target[1], self.nodes[i].local.h, true),
         });
         let geometry = target_node.and_then(|(i, target_top, target_h, is_whole_node)| {
             let s = self.viewport_of(i)?;
@@ -132,7 +147,7 @@ impl<S: 'static> Runtime<S> {
             let laid_end = self.scroll_children(s).map(|c| self.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
             Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
         }).or_else(|| {
-            let (v, index) = exact_row.or_else(|| lists().find_map(|(n, v)| older(n, v).map(|i| (v, i))))?;
+            let (v, index) = self.exact_virtual_row(scope, key).map(|(_, v, i)| (v, i)).or_else(|| self.older_virtual_row(scope, key))?;
             let row_key = &v.keys[index];
             let top = f64::from(v.top + v.pad_top + v.prefix(index));
             let height = f64::from(v.height(row_key));

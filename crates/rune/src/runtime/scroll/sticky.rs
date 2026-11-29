@@ -606,15 +606,15 @@ impl<S: 'static> Runtime<S> {
             moved = true;
         }
         for r in &self.scroll_reveals {
-            let target = (0..self.nodes.len()).find(|&i| self.reveal_names(r, i))
-                .map(|i| (i, self.drawn[i][1], self.drawn[i][3]))
-                .or_else(|| {
-                    let (i, [_, y0, _, y1]) = self.highlight_target_in(&self.nodes, r.scope.as_deref(), &r.key)?;
-                    if self.subtree_exiting(i) { return None; }
+            // The same target as the first pass: a row named exactly isn't stood in for.
+            let target = self.reveal_target(r.scope.as_deref(), &r.key).map(|(i, highlight)| match highlight {
+                Some([_, y0, _, y1]) => {
                     let scale = self.drawn_scale.get(i).copied().unwrap_or(1.0);
                     let dy = (y0 - self.nodes[i].target[1]) * scale;
-                    Some((i, self.drawn[i][1] + dy, (y1 - y0).max(0.0) * scale))
-                });
+                    (i, self.drawn[i][1] + dy, (y1 - y0).max(0.0) * scale)
+                }
+                None => (i, self.drawn[i][1], self.drawn[i][3]),
+            });
             let Some((i, drawn_top, drawn_h)) = target else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.nodes[s].path == r.viewport) else { continue };
             let scale = self.drawn_scale[s];
@@ -690,19 +690,10 @@ impl<S: 'static> Runtime<S> {
         self.scroll_reveals = reveals;
     }
 
-    /// Whether node `i` is reveal `r`'s target element.
-    fn reveal_names(&self, r: &Reveal, i: usize) -> bool {
-        let n = &self.nodes[i];
-        n.named(&r.key) && !self.subtree_exiting(i)
-            && n.parent.is_none_or(|p| super::in_scope(&self.nodes[p].path, r.scope.as_deref()))
-    }
-
     /// Whether reveal `r`'s target element or highlight is mounted in its viewport.
     fn reveal_mounted(&self, r: &Reveal) -> bool {
         let in_viewport = |i: usize| self.viewport_of(i).is_some_and(|s| self.nodes[s].path == r.viewport);
-        (0..self.nodes.len()).any(|i| self.reveal_names(r, i) && in_viewport(i))
-            || self.highlight_target_in(&self.nodes, r.scope.as_deref(), &r.key)
-                .is_some_and(|(i, _)| !self.subtree_exiting(i) && in_viewport(i))
+        self.reveal_target(r.scope.as_deref(), &r.key).is_some_and(|(i, _)| in_viewport(i))
     }
 
     /// What a reveal of row `key` in viewport `path` must leave to stuck headers: `None` when

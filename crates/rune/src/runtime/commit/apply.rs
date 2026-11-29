@@ -347,7 +347,7 @@ impl<S: 'static> Runtime<S> {
             {
                 continue;
             }
-            let is_virtual = has_virtuals && self.virtuals.contains_key(&nodes[i].path);
+            let is_virtual = has_virtuals && self.virtual_at(&nodes[i].path).is_some();
             let parent_id = nodes[i].parent.map(|p| nodes[p].id);
             let spring_l = tx.motion.unwrap_or(nodes[i].motion);
             let anim_l: Anim = tx.motion_curve.unwrap_or_else(|| spring_l.into());

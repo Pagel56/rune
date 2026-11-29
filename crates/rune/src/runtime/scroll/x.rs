@@ -290,11 +290,10 @@ impl<S: 'static> Runtime<S> {
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
     /// just far enough to show it, leaving its `El::scroll_margin`.
     pub(super) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) {
-        let target = self.nodes.iter().position(|n| {
-            n.named(key) && n.parent.is_none_or(|p| super::in_scope(&self.nodes[p].path, scope))
-        }).map(|i| (i, self.nodes[i].target[0], self.nodes[i].local.w)).or_else(|| {
-            let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.nodes, scope, key)?;
-            Some((i, x0, (x1 - x0).max(0.0)))
+        // The same target as the vertical pass: a row named exactly isn't stood in for.
+        let target = self.reveal_target(scope, key).map(|(i, highlight)| match highlight {
+            Some([x0, _, x1, _]) => (i, x0, (x1 - x0).max(0.0)),
+            None => (i, self.nodes[i].target[0], self.nodes[i].local.w),
         });
         let Some((i, target_x, target_w)) = target else { return };
         let Some(v) = std::iter::successors(self.nodes[i].parent, |&p| self.nodes[p].parent)

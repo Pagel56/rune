@@ -328,17 +328,18 @@ impl<S: 'static> Runtime<S> {
 
     /// Round the end of the Tab order into the list Tab left, when what it goes round to is a
     /// control built in that list: the rows before its window come first (those after it, going
-    /// back), whatever lists were searched on the way round.
+    /// back), whatever lists were searched on the way round. Of lists inside one another, the
+    /// outermost with such rows.
     fn virtual_tab_round(&self, seek: &Seek, to: Option<usize>) -> Option<Seek> {
         if !seek.wraps || seek.round { return None; }
         let t = to?;
-        let (path, li) = self.virtuals.keys().find_map(|path| {
+        let (_, path, index) = self.virtuals.iter().filter_map(|(path, v)| {
             let li = self.live_virtual_list(path)?;
-            (t > li && t < self.subtree_past(li) && self.allowed(li)).then(|| (path, li))
-        })?;
-        if self.subtree_exiting(li) { return None; }
+            if !(t > li && t < self.subtree_past(li) && self.allowed(li)) || self.subtree_exiting(li) { return None; }
+            let index = if seek.back { (v.range.end < v.keys.len()).then(|| v.keys.len() - 1)? } else { (v.range.start > 0).then_some(0)? };
+            Some((li, path, index))
+        }).min_by_key(|&(li, _, _)| li)?;
         let v = self.virtuals.get(path)?;
-        let index = if seek.back { (v.range.end < v.keys.len()).then(|| v.keys.len() - 1)? } else { (v.range.start > 0).then_some(0)? };
         Some(Seek { list: path.clone(), key: v.keys[index].clone(), budget: BUDGET, waits: 0, round: true, ..seek.clone() })
     }
 
