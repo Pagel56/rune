@@ -106,6 +106,11 @@ mod focus;
 mod capture;
 #[path = "runtime/input/focus_machine.rs"]
 mod focus_machine;
+#[path = "runtime/input/virtual_tab.rs"]
+mod virtual_tab;
+#[cfg(test)]
+#[path = "runtime/input/virtual_tab_tests.rs"]
+mod virtual_tab_tests;
 #[path = "runtime/input/modal_focus.rs"]
 mod modal_focus;
 #[path = "runtime/input/physical.rs"]

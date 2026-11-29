@@ -602,7 +602,7 @@ impl<S: 'static> Runtime<S> {
         if !scroll_to.is_empty() || destination || follow {
             self.drop_scroll_holds();
         }
-        for r in &scroll_to { self.reveal_row(r, tx.instant); }
+        self.reveal_rows(&scroll_to, tx.instant);
         if destination || follow {
             self.step_scroll(0.0);
         }

@@ -386,6 +386,16 @@ impl<S: 'static> Runtime<S> {
         order.sort_by_key(|&i| { let n = self.nodes[i].focus.order; (if n > 0 { n } else { i32::MAX }, i) });
         order
     }
+    /// What Tab moves between: [`Self::tab_order`], less what full keyboard access leaves out.
+    pub(super) fn tab_candidates(&self) -> Vec<usize> {
+        let mut order = self.tab_order();
+        if !self.full_keyboard_access && !self.tab_visits_controls {
+            // A control that owns its keyboard (`El::on_key`) is a list of its own.
+            order.retain(|&i| self.nodes[i].input.is_some() || self.nodes[i].focus.key.is_some()
+                || self.group(i).is_some_and(|g| LIST_ROLES.contains(&self.nodes[g].role)));
+        }
+        order
+    }
     /// Type-select: the typed prefix picks the first item whose label starts with it. A
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     fn type_select(&mut self, items: &[usize], pos: usize, typed: &str) -> Option<usize> {
@@ -413,13 +423,14 @@ impl<S: 'static> Runtime<S> {
         }
         if ev.key == Key::Tab {
             if self.link_tab(ev.mods.shift) { return true; }
-            let mut order = self.tab_order();
-            if !self.full_keyboard_access && !self.tab_visits_controls {
-                // A control that owns its keyboard (`El::on_key`) is a list of its own.
-                order.retain(|&i| self.nodes[i].input.is_some() || self.nodes[i].focus.key.is_some()
-                    || self.group(i).is_some_and(|g| LIST_ROLES.contains(&self.nodes[g].role)));
+            self.focus.virtual_tab = Default::default();
+            let order = self.tab_candidates();
+            if order.is_empty() {
+                // Nothing built takes focus, but a virtual list's unbuilt rows may.
+                let Some(seek) = self.virtual_tab_target(None, None, ev.mods.shift) else { return self.active_modal().is_some() };
+                self.start_virtual_tab(seek, tx);
+                return true;
             }
-            if order.is_empty() { return self.active_modal().is_some(); }
             let current = order.iter().position(|&i| self.focus.is(&self.nodes[i].path));
             // With nothing focused, Tab goes on from where focus was or the pointer pressed last.
             let from = self.focus.tab_start().filter(|_| self.defaults.web_focus).and_then(|p| self.nodes.iter().position(|n| n.path == p));
@@ -431,6 +442,11 @@ impl<S: 'static> Runtime<S> {
                 (None, None) if ev.mods.shift => order.len() - 1,
                 (None, None) => 0,
             };
+            // Rows of a virtual list that aren't built lie on the way: Tab goes into them.
+            if let Some(seek) = self.virtual_tab_target(current.map(|c| order[c]), Some(order[next]), ev.mods.shift) {
+                self.start_virtual_tab(seek, tx);
+                return true;
+            }
             let path = self.nodes[order[next]].path.clone();
             self.set_focus(Some(path.clone()), true);
             tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));

@@ -63,6 +63,8 @@ pub(crate) enum FocusEffect {
 pub(crate) struct FocusState {
     pub(crate) focus: Focus,
     pub(crate) modality: Modality,
+    /// A Tab on its way through a virtual list's rows that aren't built.
+    pub(crate) virtual_tab: super::virtual_tab::VirtualTab,
 }
 
 impl FocusState {
