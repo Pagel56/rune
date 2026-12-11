@@ -230,7 +230,14 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
 
     #[cfg(feature = "frame-profile")]
     let mut profile = crate::frame::profile::Log::new(last_frame + 1);
-    for k in 0..=last_frame {
+    // Keyed events wait, a frame at a time, for elements not laid out yet; the run lasts as many
+    // frames longer, and the snapshot is taken as many frames later.
+    let mut keyed = KeyWait::new(dt);
+    let mut snapped = false;
+    let mut ran = 0usize;
+    for k in 0.. {
+        if k > last_frame + keyed.slip { break; }
+        ran = k + 1;
         #[cfg(feature = "frame-profile")]
         let (alloc0, commits0, cpu0) = {
             crate::frame::profile::take();
@@ -244,16 +251,20 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
         let frame_start = Instant::now();
         #[cfg(feature = "frame-profile")]
         let events0 = next_ev;
-        while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
+        while next_ev < script.len() && keyed.due(&script[next_ev], k) {
             let e = &script[next_ev];
-            next_ev += 1;
-            if let Some(g) = gate.as_mut() && !matches!(e.kind, Kind::Mark(_)) { g.input("script"); }
             let (x, y) = match &e.pos {
                 Pos::Xy(x, y) => (*x, *y),
-                Pos::Key(key) => rt.find(key).unwrap_or_else(|| die(&format!("script: no element with key {key:?}"))),
+                Pos::Key(key) => match keyed.resolve(rt.find(key)) {
+                    Keyed::At(x, y) => (x, y),
+                    Keyed::Later => break,
+                    Keyed::Missing => die(&format!("script: no element with key {key:?}")),
+                },
                 Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
                 Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
             };
+            next_ev += 1;
+            if let Some(g) = gate.as_mut() && !matches!(e.kind, Kind::Mark(_)) { g.input("script"); }
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
@@ -291,13 +302,15 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
                 }
             }
             if let Some((ov, _)) = overlay.as_mut() {
+                // When the event ran, after any wait for its element.
+                let t = e.t + keyed.slip as f64 * dt;
                 match &e.kind {
-                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
-                    Kind::Shortcut(chord) => ov.chord(e.t, chord),
+                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(t, key),
+                    Kind::Shortcut(chord) => ov.chord(t, chord),
                     &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord) }
+                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(t, &chord) }
                     }
-                    Kind::Down => ov.press(e.t, x, y),
+                    Kind::Down => ov.press(t, x, y),
                     _ => {}
                 }
             }
@@ -371,11 +384,13 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
         }
         if let Some(alpha) = &alpha { alpha.draw(&mut enc, &target.view); }
         let in_range = k >= start_frame && k < start_frame + frames;
+        let snap_now = !snapped && keyed.reached(k, snap_frame);
+        snapped |= snap_now;
         let shot = Shot {
             k,
             dump: in_range && (args.out.is_some() || args.strip.is_some()) && (k - start_frame).is_multiple_of(args.every),
             video: in_range && has_video,
-            snap: k == snap_frame && args.snap.is_some(),
+            snap: snap_now && args.snap.is_some(),
         };
         if shot.snap { snap_crop.set(crop::snap_rect(&rt, &args, scale, (wp, hp))); }
         let first_pixels = args.first_pixels && k == 0;
@@ -423,13 +438,13 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
         } else if want_pixels {
             for (shot, px) in readback.ready(&gpu.device) { deliver(shot, px); }
         }
-        if k == snap_frame
+        if snap_now
             && args.chrome_overlay
             && let Some(lights) = chrome.traffic_light_rects()
         {
             report_traffic_light_overlaps(&rt, &lights);
         }
-        if k == snap_frame
+        if snap_now
             && let Some(p) = &args.tree
         {
             let mut tree = tree_json(&rt, real_t);
@@ -456,7 +471,7 @@ pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args:
 
     if frames > 0 {
         let wall = wall.elapsed().as_secs_f64();
-        eprintln!("rune: {} frames in {wall:.2} s wall ({:.1} frames/s)", last_frame + 1, (last_frame + 1) as f64 / wall);
+        eprintln!("rune: {ran} frames in {wall:.2} s wall ({:.1} frames/s)", ran as f64 / wall);
     }
     let q = |v: &mut Vec<f64>, p: f64| {
         v.sort_by(f64::total_cmp);

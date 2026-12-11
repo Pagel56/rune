@@ -13,7 +13,7 @@ use crate::desktop::displays::VirtualDesktop;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::time::Instant;
 use crate::tooling::headless_run::WindowFrame;
-use crate::tooling::{Args, Ev, Kind, Pos, Shot, Timeline, Trace, die};
+use crate::tooling::{Args, Ev, KeyWait, Keyed, Kind, Pos, Shot, Timeline, Trace, die};
 
 mod composite;
 pub(crate) mod displays;
@@ -422,19 +422,28 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
     let mut drawn: Vec<(usize, bool)> = Vec::with_capacity(n);
-    for k in 0..=last_frame {
+    // As in a single window's run: keyed events wait for their elements on the virtual clock.
+    let mut keyed = KeyWait::new(dt);
+    let mut snapped = false;
+    let mut ran = 0usize;
+    for k in 0.. {
+        if k > last_frame + keyed.slip { break; }
+        ran = k + 1;
         let real_t = k as f64 * dt;
         let frame_start = Instant::now();
-        while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
+        while next_ev < script.len() && keyed.due(&script[next_ev], k) {
             let e = &script[next_ev];
-            next_ev += 1;
-            let at = || match &e.pos {
+            let (x, y) = match &e.pos {
                 Pos::Xy(x, y) => (*x, *y),
-                Pos::Key(key) => desk.find(key).unwrap_or_else(|| die(&format!("script: no element with key {key:?} in a visible window"))),
+                Pos::Key(key) => match keyed.resolve(desk.find(key)) {
+                    Keyed::At(x, y) => (x, y),
+                    Keyed::Later => break,
+                    Keyed::Missing => die(&format!("script: no element with key {key:?} in a visible window")),
+                },
                 Pos::Rel(_, _) if e.kind.at_pointer() => desk.pointer().unwrap_or((0.0, 0.0)),
                 Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
             };
-            let (x, y) = at();
+            next_ev += 1;
             match &e.kind {
                 Kind::Mark(_) => {}
                 Kind::Focus(focused) => desk.set_active(*focused),
@@ -464,13 +473,15 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                 }
             }
             if let Some((ov, _)) = overlay.as_mut() {
+                // When the event ran, after any wait for its element.
+                let t = e.t + keyed.slip as f64 * dt;
                 match &e.kind {
-                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
-                    Kind::Shortcut(chord) => ov.chord(e.t, chord),
+                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(t, key),
+                    Kind::Shortcut(chord) => ov.chord(t, chord),
                     &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord) }
+                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(t, &chord) }
                     }
-                    Kind::Down => ov.press(e.t, x, y),
+                    Kind::Down => ov.press(t, x, y),
                     _ => {}
                 }
             }
@@ -519,11 +530,13 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
             }
         }
         let in_range = k >= start_frame && k < start_frame + frames;
+        let snap_now = !snapped && keyed.reached(k, snap_frame);
+        snapped |= snap_now;
         let shot = Shot {
             k,
             dump: in_range && (args.out.is_some() || args.strip.is_some()) && (k - start_frame).is_multiple_of(args.every),
             video: in_range && has_video,
-            snap: k == snap_frame && args.snap.is_some(),
+            snap: snap_now && args.snap.is_some(),
         };
         let first_pixels = args.first_pixels && k == 0;
         let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
@@ -547,7 +560,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
         } else if want_pixels {
             for (shot, px) in readback.ready(&gpu.device) { deliver(shot, px); }
         }
-        if k == snap_frame && let Some(p) = &args.tree {
+        if snap_now && let Some(p) = &args.tree {
             let mut tree = desk.members[selected].tree(real_t);
             tree["windows"] = (0..n).map(|i| {
                 let f = desk.snapshot(i, real_t);
@@ -566,7 +579,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     if let Some(p) = &args.strip { crate::tooling::write_strip(p, &strip, (wp, hp), &crops_px, gap, args.cols); }
     let wall = wall.elapsed().as_secs_f64();
     let mean = cpu_ms.iter().sum::<f64>() / cpu_ms.len() as f64;
-    eprintln!("rune: desktop of {n} windows, {} frames in {wall:.2} s wall, gpu init {init_ms:.1} ms, frame cpu mean {mean:.3} ms", last_frame + 1);
+    eprintln!("rune: desktop of {n} windows, {ran} frames in {wall:.2} s wall, gpu init {init_ms:.1} ms, frame cpu mean {mean:.3} ms");
     for m in &mut desk.members {
         if let Some(s) = m.summary(&gpu.device) { eprintln!("{s}"); }
     }

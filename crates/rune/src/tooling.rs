@@ -459,6 +459,66 @@ impl Ev {
     }
 }
 
+/// Virtual seconds a scripted event waits for the element its key names before the run fails.
+pub(crate) const KEY_WAIT: f64 = 2.0;
+
+/// A headless run's scripted events on the virtual clock. An event at an element's key whose
+/// element isn't laid out yet (data an app loads off the main thread, say) waits for it a frame
+/// at a time, for at most [`KEY_WAIT`]; it and every event after it then run that many frames
+/// late, so the script keeps its order and spacing. Runs that never wait are unchanged.
+#[derive(Debug)]
+pub(crate) struct KeyWait {
+    dt: f64,
+    budget: usize,
+    /// Frames the script runs behind its own times.
+    pub(crate) slip: usize,
+    /// Frames the event now due has waited for its element.
+    waited: usize,
+}
+
+/// Where a keyed event lands this frame, if it can.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Keyed {
+    At(f32, f32),
+    /// Not laid out yet: try again next frame.
+    Later,
+    /// Not laid out within the budget.
+    Missing,
+}
+
+impl KeyWait {
+    pub(crate) fn new(dt: f64) -> KeyWait {
+        KeyWait { dt, budget: (KEY_WAIT / dt).ceil() as usize, slip: 0, waited: 0 }
+    }
+
+    /// Whether `e` is due on frame `k`, `slip` frames late.
+    pub(crate) fn due(&self, e: &Ev, k: usize) -> bool {
+        e.t + self.slip as f64 * self.dt <= k as f64 * self.dt + 1e-9
+    }
+
+    /// The point a keyed event lands on, given what the frame found for its key.
+    pub(crate) fn resolve(&mut self, found: Option<(f32, f32)>) -> Keyed {
+        match found {
+            Some((x, y)) => {
+                self.waited = 0;
+                Keyed::At(x, y)
+            }
+            None if self.waited < self.budget => {
+                self.waited += 1;
+                self.slip += 1;
+                Keyed::Later
+            }
+            None => Keyed::Missing,
+        }
+    }
+
+    /// Whether frame `k` has reached `frame` of the script's own timeline, counting the frames it
+    /// slipped: a snapshot meant for after an event is taken after it however late it ran.
+    pub(crate) fn reached(&self, k: usize, frame: usize) -> bool {
+        k >= frame + self.slip
+    }
+}
+
 pub(crate) fn read_script(args: &Args) -> Option<Value> {
     args.script.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
