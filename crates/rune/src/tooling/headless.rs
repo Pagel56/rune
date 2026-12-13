@@ -404,7 +404,13 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         app.open_popup_headless();
     }
 
-    for k in 0..=last_frame {
+    // Keyed events wait, a frame at a time, for elements not laid out yet; the run lasts as many
+    // frames longer, and the snapshot is taken as many frames later.
+    let mut keyed = KeyWait::new(dt);
+    let mut ran = 0usize;
+    for k in 0.. {
+        if k > last_frame + keyed.slip { break; }
+        ran = k + 1;
         #[cfg(feature = "frame-profile")]
         let (alloc0, commits0, cpu0) = {
             crate::frame::profile::take();
@@ -424,11 +430,10 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         let script_before = next_ev;
         #[cfg(feature = "frame-profile")]
         let events0 = next_ev;
-        while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
+        while next_ev < script.len() && keyed.due(&script[next_ev], k) {
             let e = &script[next_ev];
-            next_ev += 1;
-            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) { g.input("script"); }
             if let Kind::AwaitKey { key, wait_s } = &e.kind {
+                next_ev += 1;
                 let waited = await_key(
                     app,
                     &state.wake,
@@ -448,7 +453,26 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 }
                 continue;
             }
-            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down).unwrap_or_else(|msg| die(&format!("script: {msg}")));
+            let (x, y) = match crate::tooling::script_point(app.rt(), e, last_down) {
+                Ok((x, y)) => {
+                    keyed.resolve(Some((x, y)));
+                    (x, y)
+                }
+                // No element with the key yet: try again next frame, on the virtual clock.
+                Err(msg) => match &e.pos {
+                    Pos::Key(key) if app.rt().find(key).is_none() => match keyed.resolve(None) {
+                        Keyed::Later => {
+                            // The snapshot, not taken yet, waits as long.
+                            if k <= state.snap_frame { state.snap_frame += 1; }
+                            break;
+                        }
+                        _ => die(&format!("script: {msg}")),
+                    },
+                    _ => die(&format!("script: {msg}")),
+                },
+            };
+            next_ev += 1;
+            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_)) { g.input("script"); }
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
@@ -474,13 +498,15 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 }
             }
             if let Some((ov, _)) = state.overlay.as_mut() {
+                // When the event ran, after any wait for its element.
+                let t = keyed.ran_at(e);
                 match &e.kind {
-                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
-                    Kind::Shortcut(chord) => ov.chord(e.t, chord),
+                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(t, key),
+                    Kind::Shortcut(chord) => ov.chord(t, chord),
                     &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord) }
+                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(t, &chord) }
                     }
-                    Kind::Down => ov.press(e.t, x, y),
+                    Kind::Down => ov.press(t, x, y),
                     _ => {}
                 }
             }
@@ -537,7 +563,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
 
     if frames > 0 {
         let wall = wall.elapsed().as_secs_f64();
-        eprintln!("rune: {} frames in {wall:.2} s wall ({:.1} frames/s)", last_frame + 1, (last_frame + 1) as f64 / wall);
+        eprintln!("rune: {ran} frames in {wall:.2} s wall ({:.1} frames/s)", ran as f64 / wall);
     }
     let loop_checked = state.loop_check.report();
     let q = |v: &mut Vec<f64>, p: f64| {

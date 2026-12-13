@@ -274,6 +274,82 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
 }
 
 #[test]
+fn a_keyed_event_waits_frame_by_frame_within_its_budget() {
+    let tap = parse_script(json!([{"t": 0.1, "type": "tap", "key": "late"}]));
+    // 2 s at 8 fps: 16 frames.
+    let mut keyed = KeyWait::new(0.125);
+    assert!(!keyed.due(&tap[0], 0) && keyed.due(&tap[0], 1));
+    for waited in 1..=16 {
+        assert_eq!(keyed.resolve(None), Keyed::Later, "frame {waited} of the {KEY_WAIT} s budget");
+        assert!(!keyed.due(&tap[0], waited) && keyed.due(&tap[0], waited + 1), "due again the next frame");
+    }
+    assert_eq!(keyed.resolve(None), Keyed::Missing, "past the budget");
+    let mut keyed = KeyWait::new(0.125);
+    assert_eq!(keyed.resolve(None), Keyed::Later);
+    assert_eq!(keyed.resolve(Some((4.0, 5.0))), Keyed::At(4.0, 5.0));
+    assert_eq!(keyed.slip, 1, "events after it run as late");
+    assert!((keyed.ran_at(&tap[0]) - 0.225).abs() < 1e-9, "it ran a frame late");
+    assert!(keyed.reached(11, 10) && !keyed.reached(10, 10), "the snapshot follows the slip");
+    for _ in 0..16 { assert_eq!(keyed.resolve(None), Keyed::Later, "each event has the whole budget"); }
+}
+
+/// Mounts `late` once the virtual clock reaches 0.3 s, as data loaded off the main thread
+/// does; a tap counts in a keyed `taps-N`.
+fn late_element() -> AppSpec<(bool, u32)> {
+    fn view(s: &(bool, u32), _: &mut Cx<(bool, u32)>) -> El {
+        let late = s.0.then(|| crate::el().key("late").size(50.0, 50.0).on_press(|s: &mut (bool, u32)| s.1 += 1));
+        crate::col().key("root").w_full().h_full().children(late).child(crate::el().key(format!("taps-{}", s.1)).size(10.0, 10.0))
+    }
+    fn poll(s: &mut (bool, u32), clock: f64, _: &mut Tx) -> bool {
+        let shown = clock >= 0.3;
+        !std::mem::replace(&mut s.0, shown) && shown
+    }
+    AppSpec { poll: Some(poll), ..AppSpec::new("late", (200.0, 200.0), || (false, 0), view) }
+}
+
+#[test]
+fn a_scripted_tap_waits_for_an_element_laid_out_a_few_frames_late() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-key-wait-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "key": "late"}]"#).unwrap();
+    let tree = dir.join("tree.json");
+    let args = ["--script", script.to_str().unwrap(), "--scale", "1", "--fps", "60", "--tree", tree.to_str().unwrap()];
+    headless(crate::App::new(late_element()), Args::parse_from(args.map(String::from).into()));
+    let tree = std::fs::read_to_string(tree).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(tree.contains("taps-1"), "the tap waited for `late` and pressed it once: {tree}");
+}
+
+#[test]
+fn a_scripted_tap_on_a_key_never_laid_out_fails_after_the_wait() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    // The run exits the process, so a copy of this test binary runs it.
+    const CHILD: &str = "RUNE_KEY_WAIT_CHILD";
+    if let Some(script) = std::env::var_os(CHILD) {
+        let _turn = headless_run::test_turn();
+        let args = ["--script".to_owned(), script.to_string_lossy().into_owned(), "--scale".into(), "1".into(), "--fps".into(), "60".into()];
+        headless(crate::App::new(late_element()), Args::parse_from(args.into()));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rune-key-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "key": "never"}]"#).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tooling::tests::a_scripted_tap_on_a_key_never_laid_out_fails_after_the_wait", "--nocapture", "--test-threads", "1"])
+        .env(CHILD, &script)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(r#"script: no element with key "never""#), "{stderr}");
+}
+
+#[test]
 fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = headless_run::test_turn();
