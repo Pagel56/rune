@@ -38,24 +38,31 @@ pub(super) fn path_bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The `Response` signal: 0 is a choice, 1 a cancelled dialog, 2 a dialog that ended another
-/// way (for example closed with its parent), which is also no choice.
+/// way (for example closed with its parent), which is also no choice. A choice must name its
+/// files; a one-file dialog reads only the first.
 pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Option<PathBuf>, FileDialogError> {
     match status {
-        0 => uris.first().map(|uri| uri_path(uri)).transpose(),
+        0 => uris.first().map(|uri| uri_path(uri)).transpose()?.map(Some).ok_or_else(no_files),
         1 | 2 => Ok(None),
         n => Err(FileDialogError(format!("file dialog portal response {n}"))),
     }
 }
 
 /// Multi-file `Response` signal: decodes every `file://` URI in `uris`, returning `Ok(None)` on
-/// cancellation or an empty choice and failing if any URI is non-local.
+/// cancellation and failing if any URI is non-local or the choice names no files.
 pub(super) fn outcome_many(status: u32, uris: &[String]) -> Result<Option<Vec<PathBuf>>, FileDialogError> {
     match status {
-        0 if uris.is_empty() => Ok(None),
+        0 if uris.is_empty() => Err(no_files()),
         0 => uris.iter().map(|uri| uri_path(uri)).collect::<Result<Vec<_>, _>>().map(Some),
         1 | 2 => Ok(None),
         n => Err(FileDialogError(format!("file dialog portal response {n}"))),
     }
+}
+
+/// A choice (status 0) whose `uris` are missing, mistyped or empty: the portal answered without
+/// its files, which is an error, never a cancel.
+fn no_files() -> FileDialogError {
+    FileDialogError("file dialog portal answered a choice without its files".into())
 }
 
 /// A local `file://` URI as a path, percent-decoded to raw bytes.
@@ -95,7 +102,8 @@ mod tests {
         assert_eq!(outcome(0, &uris(&["file://localhost/tmp/a%2fb", "file:///tmp/second"])).unwrap(),
             Some(PathBuf::from("/tmp/a/b")));
         assert_eq!(outcome(0, &uris(&["file://LOCALHOST/tmp/a"])).unwrap(), Some(PathBuf::from("/tmp/a")));
-        assert_eq!(outcome(0, &[]).unwrap(), None);
+        // A choice that names no files is an error, not a cancel.
+        assert!(outcome(0, &[]).is_err());
         // A malformed or truncated escape stays literal.
         assert_eq!(uri_path("file:///tmp/100%").unwrap(), PathBuf::from("/tmp/100%"));
         assert_eq!(uri_path("file:///tmp/1%2").unwrap(), PathBuf::from("/tmp/1%2"));
@@ -111,7 +119,7 @@ mod tests {
             outcome_many(0, &uris(&["file:///home/a/My%20Export%20%E5%BD%95.csv", "file://localhost/tmp/a%2fb"])).unwrap(),
             Some(vec![PathBuf::from("/home/a/My Export 录.csv"), PathBuf::from("/tmp/a/b")])
         );
-        assert_eq!(outcome_many(0, &[]).unwrap(), None);
+        assert!(outcome_many(0, &[]).is_err(), "a choice without files is not a cancel");
         assert!(outcome_many(0, &uris(&["file:///tmp/ok", "https://example.com/bad"])).is_err());
         assert!(outcome_many(0, &uris(&["file://server/share/a"])).is_err());
         assert_eq!(outcome_many(1, &uris(&["file:///tmp/a"])).unwrap(), None);

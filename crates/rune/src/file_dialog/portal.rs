@@ -51,7 +51,7 @@ fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDi
     }
     map
 }
-/// A reply's `uris`, empty when absent or mistyped.
+/// A reply's `uris`, empty when absent or mistyped (`outcome` refuses a choice without them).
 fn uris(results: &HashMap<String, OwnedValue>) -> Vec<String> {
     results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
 }
@@ -146,6 +146,8 @@ mod tests {
         assert!(uris(&HashMap::new()).is_empty());
         let mistyped = HashMap::from([("uris".to_string(), OwnedValue::try_from(Value::from(7u32)).unwrap())]);
         assert!(uris(&mistyped).is_empty());
+        assert!(outcome(0, &uris(&mistyped)).is_err(), "a choice without readable files is not a cancel");
+        assert!(outcome_many(0, &uris(&HashMap::new())).is_err());
     }
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {
