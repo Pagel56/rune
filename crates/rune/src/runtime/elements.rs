@@ -34,8 +34,9 @@ pub struct ElementInfo {
     pub key: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
-    /// What a text element shows (none for a secure field). An element of role `"text"` drawn
-    /// from several texts, such as rune-kit's `RollingText`, gives its label.
+    /// What a text element shows (none for a secure field), without the marks of its isolates
+    /// (`El::isolate`), which draw nothing. An element of role `"text"` drawn from several texts,
+    /// such as rune-kit's `RollingText`, gives its label.
     pub text: Option<String>,
     pub rect: [f32; 4],
     pub target: [f32; 4],
@@ -406,7 +407,7 @@ impl RuntimeCore {
                     role: n.role,
                     label: n.label.as_deref().map(str::to_owned),
                     text: match &n.text {
-                        Some(t) => (!secure).then(|| t.source_text().to_owned()),
+                        Some(t) => (!secure).then(|| t.shown_text().into_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
                         None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role == "text"),
                     },

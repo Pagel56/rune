@@ -390,3 +390,16 @@ fn shrink_to_fit_text_with_negative_tracking_and_bidi_isolate_stays_single_line(
     assert_eq!(fit.rect[3], body.text_size.unwrap()[1]);
     assert_eq!(fit.rect[3], 20.0);
 }
+
+/// An isolate's marks draw nothing, so an element's text, as `Runtime::elements` gives it, is what
+/// was authored: `#5` and `don't` read as written, whatever marks keep their order.
+#[test]
+fn element_text_leaves_out_isolate_marks() {
+    let mut rt = Runtime::new((), |_: &(), _| {
+        col().child(crate::el::text("Event body #5 for don't").isolate(11..13, crate::Direction::Ltr).isolate(18..23, crate::Direction::Auto).key("body"))
+    }, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let body = elements.iter().find(|e| e.key.as_deref() == Some("body")).unwrap();
+    assert_eq!(body.text.as_deref(), Some("Event body #5 for don't"));
+}

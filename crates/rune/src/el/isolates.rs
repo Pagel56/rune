@@ -130,6 +130,31 @@ impl TextSpec {
     }
 }
 
+impl TextSpec {
+    /// The authored text as it shows: [`Self::source_text`] without the isolate marks
+    /// [`Self::apply_isolates`] wrote into it, which draw nothing and which copying leaves out.
+    pub(crate) fn shown_text(&self) -> std::borrow::Cow<'_, str> {
+        let text = self.source_text();
+        if self.source.is_some() {
+            return text.into();
+        }
+        let is_mark = |&&(a, b): &&(u32, u32)| {
+            b - a == MARK && text.get(a as usize..b as usize).is_some_and(|m| matches!(m, "\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}"))
+        };
+        if !self.cold.uncopied.iter().any(|r| is_mark(&r)) {
+            return text.into();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for &(a, b) in self.cold.uncopied.iter().filter(is_mark) {
+            out.push_str(&text[at..a as usize]);
+            at = b as usize;
+        }
+        out.push_str(&text[at..]);
+        out.into()
+    }
+}
+
 /// The sorted, disjoint isolates whose marks a text now holds, to move byte ranges with.
 struct Marks<'a>(&'a [(u32, u32, Direction)]);
 
